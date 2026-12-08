@@ -28,7 +28,19 @@ if TYPE_CHECKING:
     import numpy as np
 
 __version__: str = _core.__version__
-__all__ = ["Recording", "Result", "VariantResult", "classify", "predict", "read", "run", "__version__"]
+__all__ = [
+    "Recording",
+    "Result",
+    "VariantResult",
+    "classify",
+    "classify_arrays",
+    "delay_landscape",
+    "predict",
+    "quality",
+    "read",
+    "run",
+    "__version__",
+]
 
 PathLike = Union[str, "os.PathLike[str]"]
 
@@ -415,3 +427,184 @@ def predict(
         if sfreq is not None:
             argv += ["--sr", str(sfreq)]
         return _command(argv)
+
+
+def quality(
+    source: Union[PathLike, Recording, Any],
+    *,
+    channels: Optional[Sequence[str]] = None,
+    reference: Optional[str] = None,
+    electrodes: Optional[PathLike] = None,
+    sfreq: Optional[float] = None,
+    line_freq_hz: float = 60.0,
+    line_band_half_width_hz: float = 2.0,
+    broadband_low_hz: float = 0.5,
+    broadband_high_hz: float = 200.0,
+    max_line_power_ratio: float = 0.10,
+    min_window_std_ratio: float = 0.01,
+    window_length: int = 200,
+    window_step: int = 100,
+    start_sample: int = 0,
+    end_sample: Optional[int] = None,
+) -> dict:
+    """Computes channel line-noise power ratio and per-window saturation/flatline artifact masks.
+
+    Accepts a recording path, a `Recording`, an MNE `Raw`, or a `(channels, samples)` NumPy array.
+    """
+    import numpy as np
+
+    if isinstance(source, (str, os.PathLike)):
+        rec = read(source, reference=reference, electrodes=electrodes, sfreq=sfreq)
+        data = rec.data
+        rate = sfreq if sfreq is not None else rec.sfreq
+        ch_names = list(rec.ch_names)
+    elif isinstance(source, Recording):
+        data = source.data
+        rate = sfreq if sfreq is not None else source.sfreq
+        ch_names = list(source.ch_names)
+    elif hasattr(source, "get_data") and hasattr(source, "info"):
+        data = source.get_data()
+        rate = sfreq if sfreq is not None else float(source.info["sfreq"])
+        ch_names = list(source.ch_names)
+    else:
+        data = np.asarray(source, dtype=np.float64)
+        rate = float(sfreq) if sfreq is not None else 1.0
+        ch_names = list(channels) if channels is not None else [f"ch{i}" for i in range(data.shape[0])]
+
+    arr = np.ascontiguousarray(data, dtype=np.float64)
+    ch_indices: Optional[list[int]] = None
+    if channels is not None and isinstance(source, (str, os.PathLike, Recording)) or (
+        channels is not None and hasattr(source, "ch_names")
+    ):
+        name_to_idx = {name: i for i, name in enumerate(ch_names)}
+        ch_indices = [name_to_idx[c] for c in channels if c in name_to_idx]
+
+    config: dict[str, Any] = {
+        "line_freq_hz": float(line_freq_hz),
+        "line_band_half_width_hz": float(line_band_half_width_hz),
+        "broadband_low_hz": float(broadband_low_hz),
+        "broadband_high_hz": float(broadband_high_hz),
+        "max_line_power_ratio": float(max_line_power_ratio),
+        "min_window_std_ratio": float(min_window_std_ratio),
+        "window_length": int(window_length),
+        "window_step": int(window_step),
+        "start_sample": int(start_sample),
+    }
+    if end_sample is not None:
+        config["end_sample"] = int(end_sample)
+    if ch_indices is not None:
+        config["channels"] = ch_indices
+    return json.loads(_core.quality(arr, float(rate), json.dumps(config), ch_names))
+
+
+def delay_landscape(
+    source: Union[PathLike, Recording, Any],
+    *,
+    delay_min: int = 1,
+    delay_max: int = 20,
+    wl: int = 200,
+    ws: int = 100,
+    start_sample: int = 0,
+    end_sample: Optional[int] = None,
+    channels: Optional[Sequence[Union[int, str]]] = None,
+    reference: Optional[str] = None,
+    electrodes: Optional[PathLike] = None,
+    sfreq: Optional[float] = None,
+    model_terms: Optional[Sequence[int]] = None,
+    dm: int = 4,
+    order: int = 4,
+) -> dict:
+    """Sweeps `(tau1, tau2)` pairs over `[delay_min, delay_max]` and returns the 2D mean ST fit-error surface."""
+    import numpy as np
+
+    ch_names: Optional[list[str]] = None
+    if isinstance(source, (str, os.PathLike)):
+        rec = read(source, reference=reference, electrodes=electrodes, sfreq=sfreq)
+        data = rec.data
+        ch_names = list(rec.ch_names)
+    elif isinstance(source, Recording):
+        data = source.data
+        ch_names = list(source.ch_names)
+    elif hasattr(source, "get_data") and hasattr(source, "info"):
+        data = source.get_data()
+        ch_names = list(source.ch_names)
+    else:
+        data = np.asarray(source, dtype=np.float64)
+
+    arr = np.ascontiguousarray(data, dtype=np.float64)
+    n_ch, n_samples = arr.shape
+    if channels is None:
+        ch_indices = list(range(n_ch))
+    elif all(isinstance(c, int) for c in channels):
+        ch_indices = [int(c) for c in channels]
+    elif ch_names is not None:
+        name_to_idx = {name: i for i, name in enumerate(ch_names)}
+        ch_indices = [name_to_idx[str(c)] for c in channels if str(c) in name_to_idx]
+    else:
+        raise ValueError("channel names require a Recording, file path, or MNE Raw")
+
+    req: dict[str, Any] = {
+        "channels": ch_indices,
+        "start_sample": int(start_sample),
+        "end_sample": int(end_sample) if end_sample is not None else int(n_samples),
+        "window_length": int(wl),
+        "window_step": int(ws),
+        "dm": int(dm),
+        "order": int(order),
+        "delay_min": int(delay_min),
+        "delay_max": int(delay_max),
+    }
+    if model_terms is not None:
+        req["model_terms"] = [int(t) for t in model_terms]
+    return json.loads(_core.delay_landscape(arr, json.dumps(req)))
+
+
+def classify_arrays(
+    segments: Sequence[Any],
+    labels: Sequence[str],
+    *,
+    groups: Optional[Sequence[str]] = None,
+    ch_names: Optional[Sequence[str]] = None,
+    wl: int = 200,
+    ws: int = 100,
+    dm: int = 4,
+    order: int = 2,
+    n_terms: int = 3,
+    delays: Sequence[int] = (7, 10),
+    delay_range: Tuple[int, int] = (1, 15),
+    folds: int = 5,
+    shrinkage: float = 0.05,
+    nested: bool = True,
+    top: int = 8,
+) -> dict:
+    """Runs DDA structure selection and LDA classification directly on in-memory `(channels, samples)` arrays."""
+    import numpy as np
+
+    arrays = [np.ascontiguousarray(s, dtype=np.float64) for s in segments]
+    if not arrays:
+        raise ValueError("segments must be non-empty")
+    n_ch = arrays[0].shape[0]
+    names = list(ch_names) if ch_names is not None else [f"ch{i}" for i in range(n_ch)]
+    grp = list(groups) if groups is not None else [f"g{i}" for i in range(len(arrays))]
+    config = {
+        "wl": int(wl),
+        "ws": int(ws),
+        "dm": int(dm),
+        "order": int(order),
+        "n_terms": int(n_terms),
+        "delays": [int(d) for d in delays],
+        "delay_range": [int(delay_range[0]), int(delay_range[1])],
+        "folds": int(folds),
+        "shrinkage": float(shrinkage),
+        "nested": bool(nested),
+    }
+    return json.loads(
+        _core.classify_arrays(
+            arrays,
+            [str(x) for x in labels],
+            [str(x) for x in grp],
+            names,
+            json.dumps(config),
+            int(top),
+        )
+    )

@@ -1598,6 +1598,349 @@ pub(crate) fn solve_all_selected_ccd_fast(
     Some(out)
 }
 
+/// Precomputed per-window cross-channel Gram matrix across all finite channels (`0..cols`),
+/// allowing `MVCCD`, `AutoTargetSparse`, `AutoSharedParents`, and `AutoGroupOmp` to solve
+/// arbitrary channel subsets `[inputs..., target]` in `O((m*K)^3)` without rebuilding design matrices.
+pub(crate) struct WindowChannelGramCache {
+    cols: usize,
+    k: usize,
+    rows: usize,
+    valid: Vec<bool>,
+    /// Flat `(cols*k) x (cols*k)` symmetric `T^T T`.
+    tt: Vec<f64>,
+    /// Flat `(cols*k) x cols` cross products `T^T D`, indexed `[col_idx * cols + target]`.
+    td: Vec<f64>,
+    /// Length `cols`: `d_c^T d_c`.
+    dd: Vec<f64>,
+}
+
+impl WindowChannelGramCache {
+    pub(crate) fn compute(window: &PreparedWindow, model: &ModelSpec) -> Self {
+        let cols = window.cols;
+        let k = model.primary_terms.len();
+        let rows = model.window_length;
+        let p = cols * k;
+        let mut valid = vec![false; cols];
+        let mut x_vecs = vec![0.0_f64; p * rows];
+        let mut dd = vec![f64::NAN; cols];
+
+        for c in 0..cols {
+            if !window.channel_all_finite(c) || window.channel_deriv(c).len() < rows {
+                continue;
+            }
+            let shifted = window.channel_shifted(c);
+            let deriv = &window.channel_deriv(c)[..rows];
+            let mut ok = true;
+            for (ti, term) in model.primary_terms.iter().enumerate() {
+                let dst = &mut x_vecs[(c * k + ti) * rows..(c * k + ti + 1) * rows];
+                fill_term_column(shifted, window.max_delay, term, dst);
+                if dst.iter().any(|v| !v.is_finite()) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let d_sq = dot_f64(deriv, deriv);
+                if d_sq.is_finite() {
+                    dd[c] = d_sq;
+                    valid[c] = true;
+                }
+            }
+        }
+
+        let mut tt = vec![0.0_f64; p * p];
+        for ci in 0..cols {
+            if !valid[ci] {
+                continue;
+            }
+            for ti in 0..k {
+                let i = ci * k + ti;
+                let vi = &x_vecs[i * rows..(i + 1) * rows];
+                for cj in ci..cols {
+                    if !valid[cj] {
+                        continue;
+                    }
+                    let tj_start = if cj == ci { ti } else { 0 };
+                    for tj in tj_start..k {
+                        let j = cj * k + tj;
+                        let v = dot_f64(vi, &x_vecs[j * rows..(j + 1) * rows]);
+                        tt[i * p + j] = v;
+                        tt[j * p + i] = v;
+                    }
+                }
+            }
+        }
+
+        let mut td = vec![0.0_f64; p * cols];
+        for ci in 0..cols {
+            if !valid[ci] {
+                continue;
+            }
+            for ti in 0..k {
+                let i = ci * k + ti;
+                let vi = &x_vecs[i * rows..(i + 1) * rows];
+                for target in 0..cols {
+                    if !valid[target] {
+                        continue;
+                    }
+                    let d_t = &window.channel_deriv(target)[..rows];
+                    td[i * cols + target] = dot_f64(vi, d_t);
+                }
+            }
+        }
+
+        Self {
+            cols,
+            k,
+            rows,
+            valid,
+            tt,
+            td,
+            dd,
+        }
+    }
+
+    /// Solves `target` regressed on `[inputs..., target]` via stack/flat Cholesky on the cached Gram submatrix.
+    /// Returns `None` when any channel is invalid or the sub-problem is ill-conditioned (caller falls back to R-SVD).
+    pub(crate) fn solve_subset(&self, target: usize, inputs: &[usize]) -> Option<SolvedBlock> {
+        if target >= self.cols || !self.valid[target] {
+            return None;
+        }
+        for &c in inputs {
+            if c >= self.cols || !self.valid[c] {
+                return None;
+            }
+        }
+        let k = self.k;
+        let m = inputs.len() + 1;
+        let sub_p = m * k;
+        let p = self.cols * k;
+        let rr = self.dd[target];
+
+        // Channel list in exact regression column order: [inputs..., target].
+        let mut ch_list = Vec::with_capacity(m);
+        ch_list.extend_from_slice(inputs);
+        ch_list.push(target);
+
+        let mut sub_g = vec![0.0_f64; sub_p * sub_p];
+        let mut sub_xy = vec![0.0_f64; sub_p];
+        for (a_idx, &ca) in ch_list.iter().enumerate() {
+            for ta in 0..k {
+                let ga = ca * k + ta;
+                let la = a_idx * k + ta;
+                sub_xy[la] = self.td[ga * self.cols + target];
+                for (b_idx, &cb) in ch_list.iter().enumerate() {
+                    for tb in 0..k {
+                        let gb = cb * k + tb;
+                        let lb = b_idx * k + tb;
+                        sub_g[la * sub_p + lb] = self.tt[ga * p + gb];
+                    }
+                }
+            }
+        }
+        solve_normal_flat(
+            &sub_g,
+            &sub_xy,
+            &sub_xy,
+            rr,
+            self.rows,
+            sub_p,
+            CPU_MAX_CONDITION,
+            CPU_MIN_RESIDUAL_SHARE,
+        )
+    }
+}
+
+/// Fast exact QR projection solver for `CCDSIG` circular-shift surrogates of one `(window, target, confounds, source)`.
+/// Factors the baseline `[confounds, target]` design matrix `A_base` ONCE with Householder QR (`Q_base`),
+/// then for each circularly shifted surrogate `source` applies `Q_base^T` to the `K` surrogate columns and
+/// runs a tiny `K`-column QR on the orthogonal complement to obtain the exact surrogate RMSE.
+pub(crate) fn solve_ccdsig_surrogates_fast(
+    window: &PreparedWindow,
+    target: usize,
+    confounds: &[usize],
+    source_series: &[f64],
+    surrogate_shifts: &[usize],
+    model: &ModelSpec,
+) -> Option<Vec<f64>> {
+    let k = model.primary_terms.len();
+    let rows = model.window_length;
+    let p_base = (confounds.len() + 1) * k;
+    if k == 0 || rows <= 2 * (p_base + k) {
+        return None;
+    }
+    if !window.channel_all_finite(target) || window.channel_deriv(target).len() < rows {
+        return None;
+    }
+    if confounds.iter().any(|&c| !window.channel_all_finite(c))
+        || source_series.iter().any(|v| !v.is_finite())
+    {
+        return None;
+    }
+
+    // 1. Build column-major `A_base = [confounds..., target]` (`p_base` cols) and `qty = d_target`.
+    let mut a_base = vec![0.0_f64; p_base * rows];
+    for (idx, &ch) in confounds.iter().chain(std::iter::once(&target)).enumerate() {
+        let shifted = window.channel_shifted(ch);
+        for (ti, term) in model.primary_terms.iter().enumerate() {
+            let col = idx * k + ti;
+            let dst = &mut a_base[col * rows..(col + 1) * rows];
+            fill_term_column(shifted, window.max_delay, term, dst);
+            if dst.iter().any(|v| !v.is_finite()) {
+                return None;
+            }
+        }
+    }
+    let mut qty = window.channel_deriv(target)[..rows].to_vec();
+
+    // 2. Factor `A_base` with Householder QR, storing `(v_k, beta_k)` in `a_base` and `betas`.
+    let mut betas = vec![0.0_f64; p_base];
+    for col in 0..p_base {
+        let col_start = col * rows;
+        let len = rows - col;
+        let x0 = a_base[col_start + col];
+        let mut sigma = 0.0;
+        for i in 1..len {
+            let v = a_base[col_start + col + i];
+            sigma += v * v;
+        }
+        if !x0.is_finite() || !sigma.is_finite() {
+            return None;
+        }
+        if sigma == 0.0 {
+            continue;
+        }
+        let norm = (x0 * x0 + sigma).sqrt();
+        let alpha = if x0 <= 0.0 { norm } else { -norm };
+        let v0 = x0 - alpha;
+        let v_norm_sq = v0 * v0 + sigma;
+        if v_norm_sq == 0.0 {
+            continue;
+        }
+        let beta = 2.0 / v_norm_sq;
+        betas[col] = beta;
+        a_base[col_start + col] = v0;
+
+        let (left, right) = a_base.split_at_mut((col + 1) * rows);
+        let vk = &left[col_start + col..col_start + rows];
+        for j in 0..(p_base - col - 1) {
+            let col_j = &mut right[j * rows + col..(j + 1) * rows];
+            let dot = dot_f64(vk, col_j);
+            let scale = beta * dot;
+            for i in 0..len {
+                col_j[i] -= scale * vk[i];
+            }
+        }
+        let qty_tail = &mut qty[col..rows];
+        let dot_y = dot_f64(vk, qty_tail);
+        let scale_y = beta * dot_y;
+        for i in 0..len {
+            qty_tail[i] -= scale_y * vk[i];
+        }
+    }
+
+    // Check baseline residual norm: if near-zero, let exact fallback run to avoid tiny-residual drift.
+    let top_sq: f64 = qty[..p_base].iter().map(|v| v * v).sum();
+    let bot_sq: f64 = qty[p_base..rows].iter().map(|v| v * v).sum();
+    if !bot_sq.is_finite() || bot_sq < 1e-4 * (top_sq + bot_sq) {
+        return None;
+    }
+
+    // 3. For each circular shift, project K surrogate columns through `Q_base^T`, then tiny K-col QR on tail.
+    let tail_len = rows - p_base;
+    let mut shifted_src = vec![0.0_f64; source_series.len()];
+    let mut surr_cols = vec![0.0_f64; k * rows];
+    let mut tail_y = vec![0.0_f64; tail_len];
+    let mut rmses = Vec::with_capacity(surrogate_shifts.len());
+
+    for &shift in surrogate_shifts {
+        if shift == 0 {
+            continue;
+        }
+        let actual = shift % source_series.len();
+        if actual == 0 {
+            shifted_src.copy_from_slice(source_series);
+        } else {
+            let split = source_series.len() - actual;
+            shifted_src[..split].copy_from_slice(&source_series[actual..]);
+            shifted_src[split..].copy_from_slice(&source_series[..actual]);
+        }
+        for (ti, term) in model.primary_terms.iter().enumerate() {
+            let dst = &mut surr_cols[ti * rows..(ti + 1) * rows];
+            fill_term_column(&shifted_src, window.max_delay, term, dst);
+            if dst.iter().any(|v| !v.is_finite()) {
+                return None;
+            }
+        }
+        // Apply stored `Q_base^T` reflectors to the K surrogate columns.
+        for col in 0..p_base {
+            let beta = betas[col];
+            if beta == 0.0 {
+                continue;
+            }
+            let vk = &a_base[col * rows + col..(col + 1) * rows];
+            let len = rows - col;
+            for ti in 0..k {
+                let dst = &mut surr_cols[ti * rows + col..(ti + 1) * rows];
+                let dot = dot_f64(vk, dst);
+                let scale = beta * dot;
+                for i in 0..len {
+                    dst[i] -= scale * vk[i];
+                }
+            }
+        }
+        // Tiny K-column Householder QR on `surr_cols[ti][p_base..rows]` against `qty[p_base..rows]`.
+        tail_y.copy_from_slice(&qty[p_base..rows]);
+        for j in 0..k {
+            let col_start = j * rows + p_base;
+            let len = tail_len - j;
+            let x0 = surr_cols[col_start + j];
+            let mut sigma = 0.0;
+            for i in 1..len {
+                let v = surr_cols[col_start + j + i];
+                sigma += v * v;
+            }
+            if !x0.is_finite() || !sigma.is_finite() {
+                return None;
+            }
+            if sigma == 0.0 {
+                continue;
+            }
+            let norm = (x0 * x0 + sigma).sqrt();
+            let alpha = if x0 <= 0.0 { norm } else { -norm };
+            let v0 = x0 - alpha;
+            let v_norm_sq = v0 * v0 + sigma;
+            if v_norm_sq == 0.0 {
+                continue;
+            }
+            let beta = 2.0 / v_norm_sq;
+            surr_cols[col_start + j] = v0;
+            let (left, right) = surr_cols.split_at_mut((j + 1) * rows);
+            let vk = &left[col_start + j..col_start + tail_len];
+            for jj in 0..(k - j - 1) {
+                let col_jj = &mut right[jj * rows + p_base + j..jj * rows + rows];
+                let dot = dot_f64(vk, col_jj);
+                let scale = beta * dot;
+                for i in 0..len {
+                    col_jj[i] -= scale * vk[i];
+                }
+            }
+            let ty_tail = &mut tail_y[j..tail_len];
+            let dot_y = dot_f64(vk, ty_tail);
+            let scale_y = beta * dot_y;
+            for i in 0..len {
+                ty_tail[i] -= scale_y * vk[i];
+            }
+        }
+        let rss: f64 = tail_y[k..tail_len].iter().map(|v| v * v).sum();
+        if !rss.is_finite() {
+            return None;
+        }
+        rmses.push((rss / rows as f64).sqrt());
+    }
+    Some(rmses)
+}
+
 /// Precomputed `(M+1) x (M+1)` Gram matrix of all `M` candidate basis terms + derivative for one
 /// `(window, channel)` pair, enabling nanosecond sub-model solves across all `C(M, k)` term subsets.
 pub(crate) struct BasisChannelGram {

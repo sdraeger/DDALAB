@@ -785,8 +785,30 @@ pub(crate) fn circular_shift_series(series: &[f64], shift: usize) -> Vec<f64> {
     shifted
 }
 
+#[allow(dead_code)]
 pub(crate) fn greedy_sparse_unique_improvements(
     prepared: &PreparedWindow,
+    target_channel: usize,
+    candidate_sources: &[usize],
+    fixed_inputs: &[usize],
+    model: &ModelSpec,
+    max_active_sources: usize,
+) -> Vec<(usize, f64)> {
+    let cache = super::normal_equations::WindowChannelGramCache::compute(prepared, model);
+    greedy_sparse_unique_improvements_cached(
+        prepared,
+        Some(&cache),
+        target_channel,
+        candidate_sources,
+        fixed_inputs,
+        model,
+        max_active_sources,
+    )
+}
+
+pub(crate) fn greedy_sparse_unique_improvements_cached(
+    prepared: &PreparedWindow,
+    cache: Option<&super::normal_equations::WindowChannelGramCache>,
     target_channel: usize,
     candidate_sources: &[usize],
     fixed_inputs: &[usize],
@@ -810,11 +832,16 @@ pub(crate) fn greedy_sparse_unique_improvements(
         return Vec::new();
     }
 
+    let solve = |inputs: &[usize]| -> SolvedBlock {
+        cache
+            .and_then(|c| c.solve_subset(target_channel, inputs))
+            .unwrap_or_else(|| solve_channel_with_inputs(prepared, target_channel, inputs, model))
+    };
+
     let mut active_inputs = fixed_inputs.clone();
     let mut selected_sources = Vec::new();
     let mut remaining = candidates.clone();
-    let mut current_block =
-        solve_channel_with_inputs(prepared, target_channel, &active_inputs, model);
+    let mut current_block = solve(&active_inputs);
     let mut current_bic = bic_like_score(
         current_block.rmse,
         model.window_length,
@@ -826,8 +853,7 @@ pub(crate) fn greedy_sparse_unique_improvements(
         for &source in &remaining {
             let mut trial_inputs = active_inputs.clone();
             trial_inputs.push(source);
-            let trial_block =
-                solve_channel_with_inputs(prepared, target_channel, &trial_inputs, model);
+            let trial_block = solve(&trial_inputs);
             let trial_bic = bic_like_score(
                 trial_block.rmse,
                 model.window_length,
@@ -864,8 +890,7 @@ pub(crate) fn greedy_sparse_unique_improvements(
                 .copied()
                 .filter(|channel| *channel != source)
                 .collect::<Vec<_>>();
-            let without_block =
-                solve_channel_with_inputs(prepared, target_channel, &without_source, model);
+            let without_block = solve(&without_source);
             (
                 source,
                 crate::ccd_stats::legacy_rmse_gain_from_rmse(without_block.rmse, full_rmse),

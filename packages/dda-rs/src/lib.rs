@@ -7,9 +7,12 @@ pub mod document;
 pub mod engine;
 pub mod error;
 pub mod io;
+pub mod landscape;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lsl;
+pub mod preprocessing;
 pub mod profiling;
+pub mod quality;
 pub mod tiles;
 pub mod types;
 pub mod variants;

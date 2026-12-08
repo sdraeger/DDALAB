@@ -6,6 +6,39 @@
   padding: var(--space-4);
 }
 
+.sectionTabs {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border: 0;
+  box-shadow: inset 0 0 0 var(--hairline-width) var(--hairline);
+  border-radius: var(--radius);
+  background: var(--chrome);
+}
+
+.sectionTab {
+  flex: 1 0 auto;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-small);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition-property: background-color, color;
+  transition-duration: var(--motion-duration);
+  transition-timing-function: var(--motion-ease);
+}
+
+.sectionTab[aria-pressed="true"] {
+  background: var(--ground);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgb(10 18 28 / 0.08);
+}
+
 .section {
   display: flex;
   flex-direction: column;

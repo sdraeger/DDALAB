@@ -4,8 +4,12 @@ import type {
   Annotation,
   Block,
   BlockChunks,
+  ClassifyReport,
+  ClassifyRequest,
   CopyFile,
   DDARequest,
+  DelayLandscapeRequest,
+  DelayLandscapeResult,
   EngineVersion,
   GpuBlockPlan,
   ManifestExtras,
@@ -13,6 +17,8 @@ import type {
   Opened,
   OpenRequest,
   Plan,
+  QualityConfig,
+  QualityReport,
   ResultDocument,
 } from "./types";
 
@@ -51,6 +57,12 @@ export interface Core {
   gpuDrop(jobId: number): void;
   /** CPU reference of `gpu_sums.wgsl` for the block's prepared inputs. */
   gpuReference(handle: number, request: DDARequest, block: Block): Uint32Array;
+  /** Runs DDA structure selection & LDA classification on labeled segments of `handle`. */
+  classify(handle: number, request: ClassifyRequest): ClassifyReport;
+  /** Evaluates line-noise and saturation/flatline window quality rules on `handle`. */
+  quality(handle: number, config: QualityConfig): QualityReport;
+  /** Computes a 2D `(tau1, tau2)` ST fit-error landscape on `handle`. */
+  delayLandscape(handle: number, request: DelayLandscapeRequest): DelayLandscapeResult;
   manifest(handle: number, request: DDARequest, extras: ManifestExtras): ResultDocument;
   /** A SHA-256 stream: `update` throws on an error reply and `hex` ends the stream. */
   sha256(): { update(bytes: Uint8Array): void; hex(): string };
@@ -84,6 +96,9 @@ interface Exports {
   ddalab_gpu_finish(jobId: number, wordsPtr: number, wordsLen: number): bigint;
   ddalab_gpu_drop(jobId: number): void;
   ddalab_gpu_reference(handle: number, ptr: number, len: number, w0: number, w1: number): bigint;
+  ddalab_classify(handle: number, ptr: number, len: number): bigint;
+  ddalab_quality(handle: number, ptr: number, len: number): bigint;
+  ddalab_delay_landscape(handle: number, ptr: number, len: number): bigint;
   ddalab_manifest(handle: number, ptr: number, len: number, extrasPtr: number, extrasLen: number): bigint;
   ddalab_sha256_new(): number;
   ddalab_sha256_update(id: number, ptr: number, len: number): bigint;
@@ -227,6 +242,10 @@ export async function instantiateCore(wasm: WebAssembly.Module, read: HostRead):
           binary(abi.ddalab_gpu_reference(handle, p, n, block.w0, block.w1)),
         ).slice().buffer,
       ),
+    classify: (handle, request) => withJson(request, (p, n) => json(abi.ddalab_classify(handle, p, n))),
+    quality: (handle, config) => withJson(config, (p, n) => json(abi.ddalab_quality(handle, p, n))),
+    delayLandscape: (handle, request) =>
+      withJson(request, (p, n) => json(abi.ddalab_delay_landscape(handle, p, n))),
     manifest: (handle, request, extras) =>
       withJson(request, (p, n) => withJson(extras, (q, m) => json(abi.ddalab_manifest(handle, p, n, q, m)))),
 

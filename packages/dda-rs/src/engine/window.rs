@@ -21,6 +21,97 @@ pub(crate) struct ColumnDataset {
 }
 
 impl ColumnDataset {
+    /// Builds directly from channel-major slices `columns[channel][sample]` (zero transpose).
+    /// Maps `±inf` to `NaN` in place and precomputes raw derivatives once for clean channels.
+    pub(crate) fn from_columns(
+        mut columns: Vec<Vec<f64>>,
+        start: usize,
+        len: usize,
+        dm: usize,
+    ) -> Self {
+        let cols = columns.len();
+        let total = columns.first().map_or(0, Vec::len);
+        let end = (start + len).min(total);
+        let rows = end.saturating_sub(start);
+
+        let build_deriv = |col: &mut Vec<f64>| -> Option<Vec<f64>> {
+            if start > 0 || end < col.len() {
+                *col = col[start..end].to_vec();
+            }
+            let mut non_finite = false;
+            for v in col.iter_mut() {
+                if !v.is_finite() {
+                    if v.is_infinite() {
+                        *v = f64::NAN;
+                    }
+                    non_finite = true;
+                }
+            }
+            if non_finite || dm == 0 || rows <= 2 * dm || has_constant_run(col, NR_EXCLUDE) {
+                None
+            } else {
+                let mut d = vec![0.0_f64; rows - 2 * dm];
+                compute_deriv_finite(col, &mut d, dm, 0);
+                Some(d)
+            }
+        };
+
+        let raw_deriv = if cols >= PARALLEL_BATCH_MIN_LEN && rayon::current_thread_index().is_none()
+        {
+            columns.par_iter_mut().map(build_deriv).collect()
+        } else {
+            columns.iter_mut().map(build_deriv).collect()
+        };
+
+        Self {
+            channels: columns,
+            raw_deriv,
+            rows,
+            cols,
+            dm,
+        }
+    }
+
+    /// Applies an in-place channel transform (e.g. zero-phase filtering) and recomputes raw derivatives.
+    pub(crate) fn transform_channels<F>(&mut self, f: F)
+    where
+        F: Fn(&mut [f64]) + Sync + Send,
+    {
+        let rows = self.rows;
+        let dm = self.dm;
+        let recompute = |(col, deriv): (&mut Vec<f64>, &mut Option<Vec<f64>>)| {
+            f(col);
+            let mut non_finite = false;
+            for v in col.iter_mut() {
+                if !v.is_finite() {
+                    if v.is_infinite() {
+                        *v = f64::NAN;
+                    }
+                    non_finite = true;
+                }
+            }
+            *deriv = if non_finite || dm == 0 || rows <= 2 * dm || has_constant_run(col, NR_EXCLUDE)
+            {
+                None
+            } else {
+                let mut d = vec![0.0_f64; rows - 2 * dm];
+                compute_deriv_finite(col, &mut d, dm, 0);
+                Some(d)
+            };
+        };
+        if self.cols >= PARALLEL_BATCH_MIN_LEN && rayon::current_thread_index().is_none() {
+            self.channels
+                .par_iter_mut()
+                .zip(self.raw_deriv.par_iter_mut())
+                .for_each(recompute);
+        } else {
+            self.channels
+                .iter_mut()
+                .zip(self.raw_deriv.iter_mut())
+                .for_each(recompute);
+        }
+    }
+
     pub(crate) fn from_rows(
         samples: &[Vec<f64>],
         start: usize,

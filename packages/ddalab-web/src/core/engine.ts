@@ -4,6 +4,8 @@
 // that never get a reply (the worker script does not load) stop after a few, with the engine unavailable.
 // A DDA run gets a pool of workers of its own, which end with it: a trap or a failed worker fails the run.
 import type { ResultTile } from "../render/resultPyramid";
+import { compileWasm } from "./compileWasm";
+import wasmUrl from "./ddalab.wasm?url";
 import type { Filter } from "./filter";
 import type { FolderFile, KeptRecord } from "./imports";
 import type {
@@ -31,10 +33,17 @@ import { CACHE_MB, TileCache } from "./tileCache";
 import type {
   Block,
   BlockChunks,
+  ClassifyReport,
+  ClassifyRequest,
   DDARequest,
+  DelayLandscapeRequest,
+  DelayLandscapeResult,
   EngineVersion,
   ManifestExtras,
   Metadata,
+  PreviewResult,
+  QualityConfig,
+  QualityReport,
   RecordingInfo,
   Reference,
   ResultDocument,
@@ -134,6 +143,27 @@ export interface Engine {
    * files. The result id is the handle's id.
    */
   run(id: string, request: DDARequest, options?: { gpu?: boolean }): Promise<AnalysisHandle>;
+  /**
+   * Computes a fast, in-memory viewport DDA preview without writing OPFS files or history records.
+   * Passing `signal` aborts a stale preview cleanly; `stopPreview()` releases the reusable worker when closed.
+   */
+  preview(
+    id: string,
+    request: DDARequest,
+    options?: { gpu?: boolean; signal?: AbortSignal },
+  ): Promise<PreviewResult>;
+  /** Releases the lazily spawned live-preview worker when the lens is turned off. */
+  stopPreview(): void;
+  /** Runs DDA structure selection & LDA classification on labeled spans of `id` in an isolated worker. */
+  classify(id: string, request: ClassifyRequest, signal?: AbortSignal): Promise<ClassifyReport>;
+  /** Evaluates line-noise and saturation/flatline window quality rules on `id` using the warm worker. */
+  quality(id: string, config: QualityConfig, signal?: AbortSignal): Promise<QualityReport>;
+  /** Sweeps `(tau1, tau2)` ST fit error over a span of `id` using the warm worker. */
+  delayLandscape(
+    id: string,
+    request: DelayLandscapeRequest,
+    signal?: AbortSignal,
+  ): Promise<DelayLandscapeResult>;
   /** Deletes the files of results a reload or a crash left unfinished; their ids. */
   sweepInterrupted(): Promise<string[]>;
   /** The manifest of a complete result. */
@@ -230,9 +260,22 @@ function poolSize(input: RecordingInput, info: RecordingInfo, request: DDAReques
   return Math.min(fits, Math.max(1, Math.floor(TEXT_BYTES_PER_WORKER / bytes)));
 }
 
+/** Lazily compiles `ddalab.wasm` once on the main thread so every DDA worker instantiates without re-compiling. */
+let sharedWasm: Promise<WebAssembly.Module | undefined> | undefined;
+function getSharedWasm(): Promise<WebAssembly.Module | undefined> {
+  if (!sharedWasm) {
+    sharedWasm =
+      typeof fetch === "function" && typeof WebAssembly?.compile === "function"
+        ? compileWasm(wasmUrl).catch(() => undefined)
+        : Promise.resolve(undefined);
+  }
+  return sharedWasm;
+}
+
 /** The DDA workers of one run, started as blocks need them; `stop` ends them and what they were asked. */
-function ddaPool(input: RecordingInput, request: DDARequest, gpu = false) {
+function ddaPool(input: RecordingInput, request: DDARequest, gpu = false, wasmModule?: WebAssembly.Module) {
   const idle: Worker[] = [];
+  const seeded = new WeakSet<Worker>();
   /** A block of the run summed on the GPU. */
   let usedGpu = false;
   const asked = new Map<Worker, (error: Error) => void>();
@@ -266,7 +309,9 @@ function ddaPool(input: RecordingInput, request: DDARequest, gpu = false) {
         reject(new Error(event.message || "A DDA worker stopped"));
         drop(worker);
       };
-      worker.postMessage({ input, request, gpu, ...task } satisfies DdaRequest);
+      const moduleOnce = wasmModule && !seeded.has(worker) ? { wasmModule } : {};
+      if (wasmModule) seeded.add(worker);
+      worker.postMessage({ input, request, gpu, ...task, ...moduleOnce } satisfies DdaRequest);
     });
   return {
     memory,
@@ -582,6 +627,149 @@ export function createEngine(): Engine {
   }
   start();
 
+  let previewWorker: Worker | undefined;
+  let previewSeeded = false;
+  let previewChain = Promise.resolve();
+  const stopPreview = () => {
+    previewWorker?.terminate();
+    previewWorker = undefined;
+    previewSeeded = false;
+  };
+  const runWarm = <T>(
+    id: string,
+    build: (
+      input: RecordingInput,
+      info: RecordingInfo,
+      inputKey: string,
+      wasmModule?: WebAssembly.Module,
+    ) => DdaRequest,
+    signal?: AbortSignal,
+  ): Promise<T> => {
+    const { input, info } = opened(id);
+    const entry = scans.get(id);
+    const inputKey = `${entry?.fingerprint ?? id}:${JSON.stringify(entry?.reference ?? null)}`;
+    const runOne = async () => {
+      const wasmModule = previewSeeded ? undefined : await getSharedWasm();
+      return new Promise<T>((resolve, reject) => {
+        if (signal?.aborted) return reject(cancelled());
+        if (!previewWorker) {
+          previewWorker = new Worker(new URL("../workers/dda.worker.ts", import.meta.url), {
+            type: "module",
+          });
+          previewSeeded = false;
+        }
+        const worker = previewWorker;
+        const onAbort = () => {
+          stopPreview();
+          reject(cancelled());
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        worker.onmessage = ({ data }: MessageEvent<DdaReply>) => {
+          signal?.removeEventListener("abort", onAbort);
+          if ("error" in data) {
+            if (data.trapped) stopPreview();
+            reject(new Error(data.error));
+          } else {
+            resolve(data.ok as T);
+          }
+        };
+        worker.onerror = (event) => {
+          signal?.removeEventListener("abort", onAbort);
+          stopPreview();
+          reject(new Error(event.message || "The interactive worker stopped"));
+        };
+        const mod = wasmModule && !previewSeeded ? wasmModule : undefined;
+        if (mod) previewSeeded = true;
+        worker.postMessage(build(input, info, inputKey, mod));
+      });
+    };
+    const next = previewChain.then(runOne, runOne);
+    previewChain = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  };
+  const preview = (
+    id: string,
+    request: DDARequest,
+    options?: { gpu?: boolean; signal?: AbortSignal },
+  ): Promise<PreviewResult> =>
+    runWarm<PreviewResult>(
+      id,
+      (input, info, inputKey, wasmModule) => ({
+        input,
+        inputKey,
+        preview: true,
+        request,
+        rateHz: info.sample_rate_hz,
+        gpu: options?.gpu,
+        ...(wasmModule ? { wasmModule } : {}),
+      }),
+      options?.signal,
+    );
+  const quality = (id: string, config: QualityConfig, signal?: AbortSignal): Promise<QualityReport> =>
+    runWarm<QualityReport>(
+      id,
+      (input, _info, inputKey, wasmModule) => ({
+        input,
+        inputKey,
+        quality: config,
+        ...(wasmModule ? { wasmModule } : {}),
+      }),
+      signal,
+    );
+  const delayLandscape = (
+    id: string,
+    request: DelayLandscapeRequest,
+    signal?: AbortSignal,
+  ): Promise<DelayLandscapeResult> =>
+    runWarm<DelayLandscapeResult>(
+      id,
+      (input, _info, inputKey, wasmModule) => ({
+        input,
+        inputKey,
+        landscape: request,
+        ...(wasmModule ? { wasmModule } : {}),
+      }),
+      signal,
+    );
+  const classify = (id: string, request: ClassifyRequest, signal?: AbortSignal): Promise<ClassifyReport> => {
+    const { input } = opened(id);
+    return getSharedWasm().then(
+      (wasmModule) =>
+        new Promise<ClassifyReport>((resolve, reject) => {
+          if (signal?.aborted) return reject(cancelled());
+          const worker = new Worker(new URL("../workers/dda.worker.ts", import.meta.url), {
+            type: "module",
+          });
+          const done = () => {
+            signal?.removeEventListener("abort", onAbort);
+            worker.terminate();
+          };
+          const onAbort = () => {
+            done();
+            reject(cancelled());
+          };
+          signal?.addEventListener("abort", onAbort, { once: true });
+          worker.onmessage = ({ data }: MessageEvent<DdaReply>) => {
+            done();
+            if ("error" in data) reject(new Error(data.error));
+            else resolve(data.ok as ClassifyReport);
+          };
+          worker.onerror = (event) => {
+            done();
+            reject(new Error(event.message || "The classification worker stopped"));
+          };
+          worker.postMessage({
+            input,
+            classify: request,
+            ...(wasmModule ? { wasmModule } : {}),
+          } satisfies DdaRequest);
+        }),
+    );
+  };
+
   const engine: Engine = {
     version: () => call({ type: "version" }),
     async open(input, options) {
@@ -703,7 +891,8 @@ export function createEngine(): Engine {
         await discard();
         throw error;
       });
-      const pool = ddaPool(input, request, options?.gpu);
+      const wasmModule = await getSharedWasm();
+      const pool = ddaPool(input, request, options?.gpu, wasmModule);
       // The run holds its recording: closed meanwhile, it stays open in the engine and its hash goes on.
       runs.set(id, (runs.get(id) ?? 0) + 1);
       if (isScanned(input)) startHash(id);
@@ -757,6 +946,11 @@ export function createEngine(): Engine {
         ? Object.assign(handle, { wasmBytes: () => [...pool.memory.values()].reduce((a, b) => a + b, 0) })
         : handle;
     },
+    preview,
+    stopPreview,
+    classify,
+    quality,
+    delayLandscape,
     sweepInterrupted: () => call({ type: "sweepResults" }),
     resultManifest: (resultId) => call({ type: "resultManifest", resultId }),
     resultArray: (resultId, variant, array) => call({ type: "resultArray", resultId, variant, array }),

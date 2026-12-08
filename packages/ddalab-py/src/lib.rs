@@ -48,18 +48,19 @@ fn read<'py>(
         let info = reader.info();
         let channels = info.analysis_channels();
         let failed = |e: dda_rs::DDAError| format!("{path}: {e}");
-        let rows = reader
-            .read_rows(&channels, 0, info.sample_count as usize)
+        let cols = reader
+            .read_columns(&channels, 0, info.sample_count as usize)
             .map_err(failed)?;
         let (annotations, _) = reader.scan_annotations().map_err(failed)?;
-        // Channel-major for numpy, transposed here while the GIL is released.
-        let by_channel: Vec<f64> = (0..channels.len())
-            .flat_map(|c| rows.iter().map(move |row| row[c]))
-            .collect();
+        let samples = cols.first().map_or(0, Vec::len);
+        let mut by_channel = Vec::with_capacity(channels.len() * samples);
+        for col in cols {
+            by_channel.extend_from_slice(&col);
+        }
         Ok::<_, String>((
             info.clone(),
             channels.len(),
-            rows.len(),
+            samples,
             by_channel,
             annotations,
         ))
@@ -194,12 +195,126 @@ fn run(
     })
 }
 
+/// Evaluates declarative signal quality rules on a `(channels, samples)` NumPy array; returns JSON `QualityReport`.
+#[pyfunction]
+#[pyo3(signature = (data, sample_rate_hz, config_json, labels=None))]
+fn quality(
+    py: Python<'_>,
+    data: PyReadonlyArray2<'_, f64>,
+    sample_rate_hz: f64,
+    config_json: &str,
+    labels: Option<Vec<String>>,
+) -> PyResult<String> {
+    let cfg: dda_rs::quality::QualityConfig = serde_json::from_str(config_json)
+        .map_err(|e| PyValueError::new_err(format!("invalid quality config: {e}")))?;
+    let array = data.as_array();
+    let (channels, samples) = array.dim();
+    let labels =
+        labels.unwrap_or_else(|| (1..=channels).map(|c| format!("Channel {c}")).collect());
+    let columns: Vec<Vec<f64>> = py.detach(|| {
+        (0..channels)
+            .map(|c| {
+                let mut col = Vec::with_capacity(samples);
+                for s in 0..samples {
+                    col.push(array[[c, s]]);
+                }
+                col
+            })
+            .collect()
+    });
+    let indices: Vec<usize> = (0..channels).collect();
+    let report = py
+        .detach(|| {
+            dda_rs::quality::evaluate_columns_quality(&columns, &labels, &indices, sample_rate_hz, &cfg)
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    serde_json::to_string(&report).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+/// Computes a 2D delay-space fit-error landscape on a `(channels, samples)` NumPy array; returns JSON `DelayLandscapeResult`.
+#[pyfunction]
+#[pyo3(signature = (data, request_json))]
+fn delay_landscape(
+    py: Python<'_>,
+    data: PyReadonlyArray2<'_, f64>,
+    request_json: &str,
+) -> PyResult<String> {
+    let req: dda_rs::landscape::DelayLandscapeRequest = serde_json::from_str(request_json)
+        .map_err(|e| PyValueError::new_err(format!("invalid delay landscape request: {e}")))?;
+    let array = data.as_array();
+    let (channels, samples) = array.dim();
+    let columns: Vec<Vec<f64>> = py.detach(|| {
+        (0..channels)
+            .map(|c| {
+                let mut col = Vec::with_capacity(samples);
+                for s in 0..samples {
+                    col.push(array[[c, s]]);
+                }
+                col
+            })
+            .collect()
+    });
+    let result = py
+        .detach(|| dda_rs::landscape::compute_columns_delay_landscape(&columns, &req))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    serde_json::to_string(&result).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
+/// Runs in-memory DDA structure selection & LDA classification directly on a list of `(channels, samples)` NumPy arrays.
+#[pyfunction]
+#[pyo3(signature = (segments, labels, groups, ch_names, config_json, top=8))]
+fn classify_arrays(
+    py: Python<'_>,
+    segments: Vec<PyReadonlyArray2<'_, f64>>,
+    labels: Vec<String>,
+    groups: Vec<String>,
+    ch_names: Vec<String>,
+    config_json: &str,
+    top: usize,
+) -> PyResult<String> {
+    if segments.len() != labels.len() || segments.len() != groups.len() {
+        return Err(PyValueError::new_err(
+            "segments, labels, and groups must have the same length",
+        ));
+    }
+    let config: dda_rs::classify::SearchConfig = serde_json::from_str(config_json)
+        .map_err(|e| PyValueError::new_err(format!("invalid search config: {e}")))?;
+    let mut rust_segments = Vec::with_capacity(segments.len());
+    for (idx, ((seg, label), group)) in segments
+        .into_iter()
+        .zip(labels)
+        .zip(groups)
+        .enumerate()
+    {
+        let arr = seg.as_array();
+        let (channels, samples) = arr.dim();
+        let rows: Vec<Vec<f64>> = py.detach(|| {
+            (0..samples)
+                .map(|s| (0..channels).map(|c| arr[[c, s]]).collect())
+                .collect()
+        });
+        rust_segments.push(dda_rs::classify::Segment {
+            label,
+            group,
+            source: format!("segment_{idx}"),
+            samples: rows,
+        });
+    }
+    let report = py
+        .detach(|| dda_rs::classify::select(&rust_segments, ch_names, config, top.max(1)))
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    serde_json::to_string(&report).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(cli, m)?)?;
     m.add_function(wrap_pyfunction!(read, m)?)?;
     m.add_function(wrap_pyfunction!(run, m)?)?;
+    m.add_function(wrap_pyfunction!(quality, m)?)?;
+    m.add_function(wrap_pyfunction!(delay_landscape, m)?)?;
+    m.add_function(wrap_pyfunction!(classify_arrays, m)?)?;
     m.add_class::<Analysis>()?;
     Ok(())
 }

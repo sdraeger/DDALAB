@@ -188,3 +188,39 @@ test("open_takes_a_cache_size", () => {
   core.close(small.handle);
   core.close(standard.handle);
 });
+
+test("classify_separates_labeled_segments_in_wasm", () => {
+  const opened = core.open(recording("fixture.edf"));
+  const duration = opened.info.duration_s;
+  const step = Math.min(1, duration / 6);
+  const report = core.classify(opened.handle, {
+    segments: [
+      { label: "A", group: "g1", start_s: 0, end_s: step },
+      { label: "B", group: "g1", start_s: step, end_s: 2 * step },
+      { label: "A", group: "g2", start_s: 2 * step, end_s: 3 * step },
+      { label: "B", group: "g2", start_s: 3 * step, end_s: 4 * step },
+    ],
+    channels: [0, 1],
+    config: {
+      wl: 64,
+      ws: 32,
+      dm: 4,
+      order: 4,
+      n_terms: 2,
+      delays: [4, 7],
+      delay_range: [2, 6],
+      folds: 2,
+      shrinkage: 0.25,
+      nested: false,
+    },
+    top: 3,
+  });
+  expect(report.classes).toEqual(["A", "B"]);
+  expect(report.best.terms).toHaveLength(2);
+  expect(report.best.delays).toHaveLength(2);
+  expect(report.model.channels).toHaveLength(2);
+  expect(report.ranking.length).toBeGreaterThan(0);
+  expect(report.search_score).toBeGreaterThanOrEqual(0);
+  expect(report.search_score).toBeLessThanOrEqual(1);
+  core.close(opened.handle);
+});

@@ -75,7 +75,88 @@ export interface OverviewScene {
 /** Top band of the strip that holds the tick labels, in CSS px. */
 const TICK_BAND = 16;
 
-export function drawOverview(ctx: CanvasRenderingContext2D, scene: OverviewScene) {
+export interface NoveltyPeak {
+  timeS: number;
+  score: number;
+}
+
+/**
+ * Computes a normalized dynamical activity/novelty score in `[0, 1]` per pixel column directly from the overview
+ * envelope (zero extra disk I/O), plus up to 5 well-separated local transition/activity peaks.
+ */
+export function computeNovelty(
+  lows: Float32Array,
+  highs: Float32Array,
+  duration: number,
+): { scores: Float32Array; peaks: NoveltyPeak[] } {
+  const W = lows.length;
+  const scores = new Float32Array(W);
+  if (W === 0 || duration <= 0) return { scores, peaks: [] };
+  const spans = new Float32Array(W).fill(Number.NaN);
+  const finite: number[] = [];
+  for (let c = 0; c < W; c++) {
+    if (lows[c] <= highs[c]) {
+      const s = highs[c] - lows[c];
+      spans[c] = s;
+      finite.push(s);
+    }
+  }
+  if (finite.length < 4) return { scores, peaks: [] };
+  finite.sort((a, b) => a - b);
+  const median = finite[Math.floor(0.5 * (finite.length - 1))];
+  const q25 = finite[Math.floor(0.25 * (finite.length - 1))];
+  const p95 = finite[Math.floor(0.95 * (finite.length - 1))];
+  // Require meaningful contrast above baseline so flat/constant recordings yield no spurious peaks.
+  const dynamicSpan = p95 - median;
+  if (!(dynamicSpan > Math.max(median * 0.35, 1e-12))) return { scores, peaks: [] };
+  const changeScale = Math.max(median - q25, dynamicSpan * 0.35, 1e-12);
+
+  const raw = new Float32Array(W);
+  for (let c = 0; c < W; c++) {
+    if (!Number.isFinite(spans[c])) continue;
+    const prev = c > 0 && Number.isFinite(spans[c - 1]) ? spans[c - 1] : spans[c];
+    const amp = Math.max(0, (spans[c] - median) / dynamicSpan);
+    const change = Math.abs(spans[c] - prev) / (2.5 * changeScale);
+    raw[c] = Math.min(1, amp * 0.7 + change * 0.3);
+  }
+  // 5-column smoothing keeps peaks stable against single-pixel noise.
+  for (let c = 0; c < W; c++) {
+    let sum = 0;
+    let n = 0;
+    for (let k = Math.max(0, c - 2); k <= Math.min(W - 1, c + 2); k++) {
+      if (Number.isFinite(spans[k])) {
+        sum += raw[k];
+        n++;
+      }
+    }
+    scores[c] = n > 0 ? sum / n : 0;
+  }
+
+  // Greedy peak picking: up to 5 peaks separated by at least 6% of the recording (min 2s).
+  const minSepCols = Math.max(4, Math.round(W * Math.max(0.06, Math.min(0.25, 2 / duration))));
+  const candidates: { col: number; score: number }[] = [];
+  for (let c = 1; c < W - 1; c++) {
+    const v = scores[c];
+    if (v >= 0.45 && v >= scores[c - 1] && v >= scores[c + 1]) {
+      candidates.push({ col: c, score: v });
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  const picked: { col: number; score: number }[] = [];
+  for (const cand of candidates) {
+    if (picked.every((p) => Math.abs(p.col - cand.col) >= minSepCols)) {
+      picked.push(cand);
+      if (picked.length >= 5) break;
+    }
+  }
+  picked.sort((a, b) => a.col - b.col);
+  return {
+    scores,
+    peaks: picked.map((p) => ({ timeS: ((p.col + 0.5) / W) * duration, score: p.score })),
+  };
+}
+
+export function drawOverview(ctx: CanvasRenderingContext2D, scene: OverviewScene): NoveltyPeak[] {
   const { width: W, height: H, dpr, rows, rate, level, tiles, colors } = scene;
   const duration = rows / rate;
   const band = Math.round(TICK_BAND * dpr);
@@ -151,6 +232,20 @@ export function drawOverview(ctx: CanvasRenderingContext2D, scene: OverviewScene
     ctx.fillText(label, from, middle);
   }
 
+  // Dynamical activity ribbon along the bottom edge of the overview strip: highlights transitions and bursts
+  // computed directly from the overview tiles (zero extra disk reads).
+  const { scores, peaks } = computeNovelty(lows, highs, duration);
+  const ribbonH = Math.max(2, Math.round(3 * dpr));
+  const ribbonY = H - ribbonH;
+  for (let c = 0; c < W; c++) {
+    const s = scores[c];
+    if (s < 0.12) continue;
+    ctx.globalAlpha = Math.min(0.95, 0.2 + s * 0.75);
+    ctx.fillStyle = s >= 0.55 ? colors.event : colors.primary;
+    ctx.fillRect(c, ribbonY, 1, ribbonH);
+  }
+  ctx.globalAlpha = 1;
+
   // The events as on the plots, dashed red for the file's and solid ink for the user's, each on a ground halo.
   const line = Math.max(1, Math.round(dpr));
   const marks: [number[], string, boolean][] = [
@@ -168,4 +263,5 @@ export function drawOverview(ctx: CanvasRenderingContext2D, scene: OverviewScene
       column(ctx, px, band, line, plotH, dashed, dpr);
     }
   }
+  return peaks;
 }

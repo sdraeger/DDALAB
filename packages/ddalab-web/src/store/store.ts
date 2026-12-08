@@ -150,6 +150,9 @@ function shownAlone(s: State, next: Partial<State>): Partial<State> {
   };
 }
 
+export type LibrarySection = "all" | "files" | "openneuro" | "history";
+export type InspectorSection = "all" | "channels" | "dda" | "discover";
+
 export interface State {
   recordings: Record<string, OpenRecording>;
   activeRecordingId: string | null;
@@ -179,6 +182,14 @@ export interface State {
   splitRecording: SplitRecording | null;
   /** Live panel or tab drag state while dragging to dock or split on the workspace canvas. */
   panelDrag: PanelDrag;
+  /** Whether the Live Viewport DDA Lens track is active under the waveform. */
+  liveLens: boolean;
+  /** Whether the unified Cmd/Ctrl+K command palette dialog is open. */
+  commandPaletteOpen: boolean;
+  /** Active focus section in the library rail (`"all"` shows every section). */
+  librarySection: LibrarySection;
+  /** Active focus section in the inspector (`"all"` shows every section). */
+  inspectorSection: InspectorSection;
   /** On a phone (a window below 768 px): the one view shown, and whether the inspector covers it. */
   phone: { view: PhoneView; inspector: boolean };
   run: RunState | null;
@@ -253,6 +264,10 @@ export const useStore = create<State>()(() => ({
   rowPlotPosition: storedRowPlotPosition(),
   splitRecording: null,
   panelDrag: null,
+  liveLens: false,
+  commandPaletteOpen: false,
+  librarySection: "all",
+  inspectorSection: "all",
   phone: { view: "library", inspector: false },
   run: null,
   shownResult: null,
@@ -831,6 +846,20 @@ export function swapSplitRecordings() {
 }
 
 export const setPanelDrag = (panelDrag: PanelDrag) => useStore.setState({ panelDrag });
+
+export const setLiveLens = (liveLens: boolean) => useStore.setState({ liveLens });
+export const setCommandPaletteOpen = (commandPaletteOpen: boolean) =>
+  useStore.setState({ commandPaletteOpen });
+export const setLibrarySection = (librarySection: LibrarySection) => useStore.setState({ librarySection });
+export const setInspectorSection = (inspectorSection: InspectorSection) =>
+  useStore.setState({ inspectorSection });
+
+/** Collapses both desktop sidebars when either is open, or reopens both when both are closed. */
+export const toggleFocusCanvas = () =>
+  useStore.setState((s) => {
+    const anyOpen = s.panels.library || s.panels.inspector;
+    return { panels: { library: !anyOpen, inspector: !anyOpen } };
+  });
 
 export const togglePanel = (panel: keyof State["panels"]) =>
   useStore.setState((s) => ({ panels: { ...s.panels, [panel]: !s.panels[panel] } }));

@@ -12,7 +12,7 @@ use crate::engine::regression_batch::{solve_window_on_cpu, WindowSolutions};
 use crate::engine::variant_config::{resolve_ccd_conditioning_strategy, VariantMode};
 use crate::engine::window::PreparedWindow;
 use crate::engine::{
-    analysis_window_count, prepare_analysis_windows, resolve_basic_plan, run_request_on_device,
+    analysis_window_count, prepare_analysis_windows, resolve_basic_plan, run_request_on_columns,
     run_request_with_precomputed_basic, ComputeDevice, ExternalGpuBasic, PureRustProgress,
     ResolvedBasicPlan,
 };
@@ -96,15 +96,13 @@ pub(crate) fn selection(request: &DDARequest, rows_total: u64) -> Result<(u64, A
     Ok((first, AnalysisBounds::from_request(&local, rows)?))
 }
 
-/// Refuses highpass or lowpass preprocessing, and a channel index (in `channels`, the CT and CD pairs or a variant
-/// config) outside the `analysis_channels` analysis channels, which the engine would index out of bounds.
+/// Validates preprocessing cutoffs (requiring `sampling_rate` when highpass/lowpass are active)
+/// and checks every channel index against `analysis_channels`.
 pub fn validate_request(request: &DDARequest, analysis_channels: usize) -> Result<()> {
-    let options = &request.preprocessing_options;
-    if options.highpass.is_some() || options.lowpass.is_some() {
-        return Err(DDAError::InvalidParameter(
-            "pure Rust DDA does not yet implement highpass/lowpass preprocessing".to_string(),
-        ));
-    }
+    crate::preprocessing::validate_preprocessing(
+        &request.preprocessing_options,
+        request.sampling_rate,
+    )?;
     let mut copy = request.clone();
     let channels = channel_indices(&mut copy);
     match channels.into_iter().find(|c| **c >= analysis_channels) {
@@ -246,15 +244,15 @@ pub fn run_block(
     let (used, mut local) = localize(request, analysis.len());
     let columns: Vec<usize> = used.iter().map(|&i| analysis[i]).collect();
     let used_labels: Vec<String> = used.iter().map(|&i| labels[i].clone()).collect();
-    let rows = reader.read_rows(&columns, block.row0, (block.row1 - block.row0) as usize)?;
+    let col_data = reader.read_columns(&columns, block.row0, (block.row1 - block.row0) as usize)?;
     let start = (grid.first_row(block.w0) - block.row0) as f64;
     local.time_range = TimeRange {
         start,
         end: start + ((block.w1 - block.w0 - 1) as u64 * grid.step + grid.marker - 2) as f64,
     };
-    let mut result = run_request_on_device(
+    let mut result = run_request_on_columns(
         &local,
-        &rows,
+        col_data,
         Some(&used_labels),
         ComputeDevice::Cpu,
         progress,

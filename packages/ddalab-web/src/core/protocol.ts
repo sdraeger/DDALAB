@@ -8,11 +8,18 @@ import type {
   Block,
   BlockChunks,
   BundleLayout,
+  ClassifyReport,
+  ClassifyRequest,
   DDARequest,
+  DelayLandscapeRequest,
+  DelayLandscapeResult,
   EngineVersion,
   ManifestExtras,
   Metadata,
   Plan,
+  PreviewResult,
+  QualityConfig,
+  QualityReport,
   RecordingInfo,
   ResultDocument,
 } from "./types";
@@ -171,17 +178,43 @@ export interface AnnotationsRequest {
 /** A recording's annotation list; `skipped`: the pass over the file was not made (a remote file above 1 GiB). */
 export type Annotations = { annotations: Annotation[]; warnings: string[]; skipped?: boolean };
 
-/** Asks a DDA worker, which opens `input` itself, for a block of a run or, with `extras`, for its manifest. */
+/** Asks a DDA worker, which opens `input` itself, for a block of a run, its manifest, a live preview, quality, delay landscape, or classification. */
 export type DdaRequest =
   /** `gpu`: sum the block's basic-flavor windows on WebGPU where available (core/webgpu.ts). */
-  | { input: RecordingInput; request: DDARequest; block: Block; gpu?: boolean }
-  | { input: RecordingInput; request: DDARequest; extras: ManifestExtras };
+  (
+    | { input: RecordingInput; inputKey?: string; request: DDARequest; block: Block; gpu?: boolean }
+    | { input: RecordingInput; inputKey?: string; request: DDARequest; extras: ManifestExtras }
+    | {
+        input: RecordingInput;
+        inputKey: string;
+        preview: true;
+        request: DDARequest;
+        rateHz: number;
+        gpu?: boolean;
+      }
+    | { input: RecordingInput; inputKey?: string; classify: ClassifyRequest }
+    | { input: RecordingInput; inputKey?: string; quality: QualityConfig }
+    | { input: RecordingInput; inputKey?: string; landscape: DelayLandscapeRequest }
+  ) & {
+    /** Precompiled `ddalab.wasm` module shared from the main thread so workers skip redundant fetch+compile. */
+    wasmModule?: WebAssembly.Module;
+  };
 
 /** A DDA worker has one request at a time. `trapped`: the wasm instance trapped and is unusable. */
 export type DdaReply =
   /** `wasmBytes`: the instance's memory after a block, in dev and e2e builds. */
   /** `gpu`: the block's sums came from the GPU. */
-  | { ok: BlockChunks | ResultDocument; wasmBytes?: number; gpu?: boolean }
+  | {
+      ok:
+        | BlockChunks
+        | ResultDocument
+        | PreviewResult
+        | ClassifyReport
+        | QualityReport
+        | DelayLandscapeResult;
+      wasmBytes?: number;
+      gpu?: boolean;
+    }
   | { error: string; trapped: boolean };
 
 export type AnnotationsReply =

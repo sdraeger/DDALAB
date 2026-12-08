@@ -1,13 +1,19 @@
 // The overview locator: the whole recording, the view outlined with its range tab, the selection and the events.
 // The outline follows every view change at once, paging included: it moves with the traces.
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { engine } from "../../app/recordings";
 import { EngineStopped } from "../../core/engine";
 import { tileCount, tileRows } from "../../core/opfs";
 import type { ScanState } from "../../core/protocol";
 import { observeDevicePixels, type PlotSize } from "../../render/devicePixels";
 import { paramsOf } from "../../render/display";
-import { drawOverview, envelope, overviewLevel, signalChannels } from "../../render/overviewLayer";
+import {
+  drawOverview,
+  envelope,
+  type NoveltyPeak,
+  overviewLevel,
+  signalChannels,
+} from "../../render/overviewLayer";
 import { readColors, watchTheme } from "../../render/themeColors";
 import { setView, useStore } from "../../store/store";
 import { userOf } from "../annotations/model";
@@ -22,6 +28,8 @@ const digitless = (text: string) => text.replace(/\d/g, "0");
 
 export function Overview({ recordingId }: { recordingId: string }) {
   const duration = useStore((s) => s.recordings[recordingId]?.info.duration_s ?? 0);
+  const [peaks, setPeaks] = useState<NoveltyPeak[]>([]);
+  const [peakIdx, setPeakIdx] = useState(0);
   const strip = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const outline = useRef<HTMLDivElement>(null);
@@ -114,7 +122,7 @@ export function Overview({ recordingId }: { recordingId: string }) {
       const scene = [tiles.size, scanPercent, selection?.t0, selection?.t1, annotations, user, size, colors];
       if (scene.some((part, i) => part !== drawnScene[i])) {
         drawnScene = scene;
-        drawOverview(ctx, {
+        const found = drawOverview(ctx, {
           width: size.W,
           height: size.H,
           dpr: size.dpr,
@@ -128,6 +136,11 @@ export function Overview({ recordingId }: { recordingId: string }) {
           user: user.map((a) => a.onset_s),
           colors,
         });
+        setPeaks((prev) =>
+          prev.length === found.length && prev.every((p, i) => Math.abs(p.timeS - found[i].timeS) < 0.05)
+            ? prev
+            : found,
+        );
       }
       const { t0, t1 } = state.view;
       if (t0 === last.t0 && t1 === last.t1 && size.cssW === last.cssW) return;
@@ -207,11 +220,30 @@ export function Overview({ recordingId }: { recordingId: string }) {
     };
   }, [recordingId]);
 
+  const jumpPeak = () => {
+    if (peaks.length === 0) return;
+    const idx = peakIdx % peaks.length;
+    const at = peaks[idx].timeS;
+    setPeakIdx((idx + 1) % peaks.length);
+    setView((v) => ({ t0: at - (v.t1 - v.t0) / 2, t1: at + (v.t1 - v.t0) / 2 }));
+  };
+
   return (
     <div className={styles.overview} data-appear>
       <div className={styles.overviewLabel}>
         <span>Overview</span>
         <span className={styles.muted}>{compact(duration)} s</span>
+        {peaks.length > 0 && (
+          <button
+            type="button"
+            className={styles.peakJump}
+            aria-label={`Jump to dynamical peak (${peaks.length} found)`}
+            title={`Jump between ${peaks.length} high-activity transitions detected in the overview`}
+            onClick={jumpPeak}
+          >
+            {peaks.length === 1 ? "Peak →" : `Peaks (${peaks.length}) →`}
+          </button>
+        )}
       </div>
       <div
         className={styles.strip}

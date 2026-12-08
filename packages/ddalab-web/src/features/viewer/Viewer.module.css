@@ -34,6 +34,25 @@
   font-weight: var(--weight-regular);
 }
 
+.peakJump {
+  align-self: flex-start;
+  margin-top: 1px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--primary);
+  font: inherit;
+  font-size: 11px;
+  font-weight: var(--weight-strong);
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.peakJump:hover {
+  text-decoration: underline;
+}
+
 .strip {
   position: relative;
   overflow: hidden;
@@ -264,10 +283,12 @@
 
 .scale {
   display: flex;
+  flex-wrap: wrap;
+  row-gap: var(--space-1);
 }
 
 .scale > div {
-  padding: 0 var(--space-3);
+  padding: 0 var(--space-2);
   border-left: var(--hairline-width) solid var(--hairline);
 }
 
@@ -279,6 +300,7 @@
   color: var(--muted);
   font-size: 11px;
   line-height: 14px;
+  white-space: nowrap;
 }
 
 .scale dd {

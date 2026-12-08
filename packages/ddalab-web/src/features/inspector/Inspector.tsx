@@ -23,9 +23,11 @@ import { decimal } from "../../core/words";
 import {
   activeRecording,
   clearSelectedChannels,
+  type InspectorSection,
   rowChannels,
   selectAllChannels,
   selectChannels,
+  setInspectorSection,
   setSelectedChannels,
   setViewedChannels,
   showChosenOnly,
@@ -44,6 +46,7 @@ const DdaSettings = lazy(() => import("../analysis/DdaSettings").then((m) => ({ 
 const Provenance = lazy(() => import("../history/Provenance"));
 const Annotations = lazy(() => import("../annotations/AnnotationList"));
 const MetadataEditor = lazy(() => import("./MetadataEditor"));
+const DiscoveryPanel = lazy(() => import("../discovery/DiscoveryPanel"));
 
 /** The electrode groups listed before "Show all". */
 const GROUPS_SHOWN = 8;
@@ -61,6 +64,7 @@ export function Inspector() {
   const selected = useStore((s) => activeRecording(s)?.selectedChannels);
   const viewed = useStore((s) => activeRecording(s)?.viewedChannels ?? null);
   const result = useStore((s) => s.activeResultId);
+  const section = useStore((s) => s.inspectorSection);
   // The active result's provenance comes first; the result need not be of the open recording.
   const provenance = result && (
     <Suspense fallback={null}>
@@ -76,6 +80,15 @@ export function Inspector() {
       </section>
     );
   }
+  const sections: [InspectorSection, string][] = [
+    ["all", "All"],
+    ["channels", "Channels"],
+    ["dda", "DDA"],
+    ["discover", "Discover"],
+  ];
+  const showChannels = section === "all" || section === "channels";
+  const showDda = section === "all" || section === "dda";
+  const showDiscover = section === "discover";
   return (
     <section key={id} aria-label="Inspector" className={styles.inspector} data-appear>
       {provenance}
@@ -104,22 +117,53 @@ export function Inspector() {
             ))}
           </ul>
         )}
+        <nav className={styles.sectionTabs} aria-label="Inspector sections">
+          {sections.map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={styles.sectionTab}
+              aria-pressed={section === key}
+              onClick={() => setInspectorSection(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
       </header>
-      <Channels
-        key={id}
-        recordingId={id}
-        fingerprint={fingerprint}
-        info={info}
-        analysis={analysis}
-        selected={selected}
-        viewed={viewed}
-      />
-      <Suspense fallback={null}>
-        <Annotations key={id} recordingId={id} />
-      </Suspense>
-      <Suspense fallback={null}>
-        <DdaSettings recordingId={id} />
-      </Suspense>
+      {showChannels && (
+        <>
+          <Channels
+            key={id}
+            recordingId={id}
+            fingerprint={fingerprint}
+            info={info}
+            analysis={analysis}
+            selected={selected}
+            viewed={viewed}
+          />
+          <Suspense fallback={null}>
+            <Annotations key={id} recordingId={id} />
+          </Suspense>
+        </>
+      )}
+      {showDda && (
+        <Suspense fallback={null}>
+          <DdaSettings recordingId={id} />
+        </Suspense>
+      )}
+      {section === "all" && (
+        <div className={styles.discoverLink}>
+          <button type="button" className={controls.quiet} onClick={() => setInspectorSection("discover")}>
+            State separation (Inverse DDA) →
+          </button>
+        </div>
+      )}
+      {showDiscover && (
+        <Suspense fallback={null}>
+          <DiscoveryPanel key={id} recordingId={id} />
+        </Suspense>
+      )}
       <footer className={styles.footer}>
         <Suspense fallback={null}>
           <MetadataEditor

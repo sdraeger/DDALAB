@@ -12,7 +12,7 @@ import { lazy, type ReactNode, Suspense, useEffect, useRef, useState } from "rea
 import { EXPORT_TRIGGER, exportPanel, railActions } from "../features/library/LibraryRail";
 import { ariaKeys, isShortcut, printed, SHORTCUTS, type Shortcut } from "../features/tabs/keys";
 import { OWN_KEYS } from "../features/viewer/useViewerKeys";
-import { setTheme, togglePanel, useStore } from "../store/store";
+import { setCommandPaletteOpen, setTheme, toggleFocusCanvas, togglePanel, useStore } from "../store/store";
 import { openWindow, reopenable, type SavedWindow } from "../store/windows";
 import controls from "../styles/controls.module.css";
 import styles from "./AppMenu.module.css";
@@ -39,6 +39,16 @@ function exportProject() {
 }
 
 const COMMANDS = {
+  commandPalette: {
+    label: "Command palette",
+    shortcut: SHORTCUTS.commandPalette,
+    run: () => setCommandPaletteOpen(!useStore.getState().commandPaletteOpen),
+  },
+  focusCanvas: {
+    label: "Focus canvas",
+    shortcut: SHORTCUTS.focusCanvas,
+    run: () => inTransition(() => toggleFocusCanvas()),
+  },
   openFiles: { label: "Open files", shortcut: SHORTCUTS.openFiles, run: () => railActions.openFiles() },
   openFolder: { label: "Open folder", shortcut: SHORTCUTS.openFolder, run: () => railActions.openFolder() },
   openProject: { label: "Open project", run: () => railActions.openProject() },
@@ -124,6 +134,10 @@ export default function AppMenu() {
                 <Submenu label="View">
                   <Toggle command={COMMANDS.library} checked={library} />
                   <Toggle command={COMMANDS.inspector} checked={inspector} />
+                  <Menu.Separator className={styles.separator} />
+                  <Item command={COMMANDS.commandPalette} />
+                  <Item command={COMMANDS.focusCanvas} />
+                  <Menu.Separator className={styles.separator} />
                   <Menu.Separator className={styles.separator} />
                   <Menu.RadioGroup
                     value={theme ?? "system"}

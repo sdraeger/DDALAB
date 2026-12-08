@@ -25,7 +25,7 @@ import { CHECK_TEXT, checkForUpdate } from "../../app/update";
 import { droppedFiles, isProject } from "../../core/sources";
 import { messageOf } from "../../core/words";
 import type { RecentEntry } from "../../store/recent";
-import { showFolder, useStore } from "../../store/store";
+import { type LibrarySection, setLibrarySection, showFolder, useStore } from "../../store/store";
 import controls from "../../styles/controls.module.css";
 import styles from "./LibraryRail.module.css";
 
@@ -89,6 +89,7 @@ export const LibraryRail = memo(function LibraryRail() {
   const [opening, setOpening] = useState(false);
   const folder = useStore((s) => s.folder);
   const recent = useStore((s) => s.recent);
+  const section = useStore((s) => s.librarySection);
   // The hint is for a first open: it goes once a recording has a tab.
   const untouched = useStore((s) => s.tabs.length === 0);
   const attempt = useRef<Attempt>({ files: [] });
@@ -213,73 +214,106 @@ export const LibraryRail = memo(function LibraryRail() {
     };
   }, []);
 
+  const showFiles = section === "all" || section === "files";
+  const showOpenNeuro = section === "all" || section === "openneuro";
+  const showHistory = section === "all" || section === "history";
+  const sections: [LibrarySection, string][] = [
+    ["all", "All"],
+    ["files", "Files"],
+    ["openneuro", "OpenNeuro"],
+    ["history", "History"],
+  ];
+
   return (
     <div className={styles.rail}>
-      <section className={styles.section} aria-label="Drop zone">
-        <div className={styles.actions}>
-          <button type="button" className={controls.primary} onClick={() => chooseFiles()}>
-            <FilePlus aria-hidden />
-            Open files
+      <nav className={styles.sectionTabs} aria-label="Library sections">
+        {sections.map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            className={styles.sectionTab}
+            aria-pressed={section === key}
+            onClick={() => setLibrarySection(key)}
+          >
+            {label}
           </button>
-          <button type="button" className={controls.button} onClick={() => openFolder()}>
-            <FolderOpen aria-hidden />
-            Open folder
-          </button>
-        </div>
-        {untouched ? (
-          <p className={styles.hint}>
-            Or drop a recording, the folder that holds it, or a .ddalab project anywhere in this window.
-          </p>
-        ) : (
-          <Popover.Root handle={exportPanel}>
-            <Popover.Trigger
-              id={EXPORT_TRIGGER}
-              className={`${controls.quiet} ${styles.ghost} ${styles.start}`}
-            >
-              Export project
-            </Popover.Trigger>
-            <Popover.Portal>
-              <Popover.Positioner sideOffset={6} align="start">
-                <Popover.Popup className={controls.panel}>
-                  <Suspense fallback={null}>
-                    <ProjectExport />
-                  </Suspense>
-                </Popover.Popup>
-              </Popover.Positioner>
-            </Popover.Portal>
-          </Popover.Root>
-        )}
-        <input ref={filesInput} type="file" multiple hidden aria-label="Recording files" onChange={picked} />
-        <input
-          ref={folderInput}
-          type="file"
-          hidden
-          aria-label="Recording folder"
-          onChange={pickedFolder}
-          {...{ webkitdirectory: "" }}
-        />
-        <Notice
-          outcome={outcome}
-          opening={opening}
-          onChoose={(choice) => run(attempt.current, choice)}
-          onFolder={openFolder}
-        />
-      </section>
-      <Recent entries={recent} onOpen={open} />
-      {folder && (
+        ))}
+      </nav>
+      <input ref={filesInput} type="file" multiple hidden aria-label="Recording files" onChange={picked} />
+      <input
+        ref={folderInput}
+        type="file"
+        hidden
+        aria-label="Recording folder"
+        onChange={pickedFolder}
+        {...{ webkitdirectory: "" }}
+      />
+      {showFiles && (
+        <>
+          <section className={styles.section} aria-label="Drop zone">
+            <div className={styles.actions}>
+              <button type="button" className={controls.primary} onClick={() => chooseFiles()}>
+                <FilePlus aria-hidden />
+                Open files
+              </button>
+              <button type="button" className={controls.button} onClick={() => openFolder()}>
+                <FolderOpen aria-hidden />
+                Open folder
+              </button>
+            </div>
+            {untouched ? (
+              <p className={styles.hint}>
+                Or drop a recording, the folder that holds it, or a .ddalab project anywhere in this window.
+              </p>
+            ) : (
+              <Popover.Root handle={exportPanel}>
+                <Popover.Trigger
+                  id={EXPORT_TRIGGER}
+                  className={`${controls.quiet} ${styles.ghost} ${styles.start}`}
+                >
+                  Export project
+                </Popover.Trigger>
+                <Popover.Portal>
+                  <Popover.Positioner sideOffset={6} align="start">
+                    <Popover.Popup className={controls.panel}>
+                      <Suspense fallback={null}>
+                        <ProjectExport />
+                      </Suspense>
+                    </Popover.Popup>
+                  </Popover.Positioner>
+                </Popover.Portal>
+              </Popover.Root>
+            )}
+            <Notice
+              outcome={outcome}
+              opening={opening}
+              onChoose={(choice) => run(attempt.current, choice)}
+              onFolder={openFolder}
+            />
+          </section>
+          <Recent entries={recent} onOpen={open} />
+          {folder && (
+            <Suspense fallback={null}>
+              <FolderTree key={folder.key} source={folder.source} resume={folder.resume} />
+            </Suspense>
+          )}
+        </>
+      )}
+      {showOpenNeuro && (
+        <>
+          <Suspense>
+            <OpenNeuroPanel />
+          </Suspense>
+          <Suspense fallback={null}>
+            <LivePanel />
+          </Suspense>
+        </>
+      )}
+      {showHistory && (
         <Suspense fallback={null}>
-          <FolderTree key={folder.key} source={folder.source} resume={folder.resume} />
+          <HistoryRail />
         </Suspense>
       )}
-      <Suspense>
-        <OpenNeuroPanel />
-      </Suspense>
-      <Suspense fallback={null}>
-        <LivePanel />
-      </Suspense>
-      <Suspense fallback={null}>
-        <HistoryRail />
-      </Suspense>
       <p className={styles.footer}>
         Engine{" "}
         <Suspense fallback={<output>loading</output>}>

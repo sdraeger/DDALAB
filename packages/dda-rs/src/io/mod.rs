@@ -51,6 +51,10 @@ impl Reader for WithSidecars {
         self.reader.read_rows(channels, row0, rows)
     }
 
+    fn read_columns(&self, channels: &[usize], row0: u64, rows: usize) -> Result<Vec<Vec<f64>>> {
+        self.reader.read_columns(channels, row0, rows)
+    }
+
     fn read_raw_f32(
         &self,
         channels: &[usize],

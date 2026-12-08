@@ -8,6 +8,7 @@ import X from "lucide-react/dist/esm/icons/x.mjs";
 import {
   type CSSProperties,
   type KeyboardEvent,
+  lazy,
   memo,
   type PointerEvent as ReactPointerEvent,
   type Ref,
@@ -26,7 +27,7 @@ import { inTransition } from "../../app/viewTransition";
 import { getChannelHighlight, setChannelHighlight, subscribeChannelHighlight } from "../../core/highlight";
 import { clampAndSnap, RATIO_STOPS, type ResultDock } from "../../core/layoutSnap";
 import type { ResultArray } from "../../core/protocol";
-import type { ResultDocument } from "../../core/types";
+import type { QualityReport, ResultDocument } from "../../core/types";
 import { count } from "../../core/words";
 import { drawMarks, drawTimeAxis } from "../../render/axis";
 import { LUTS, type MapName, mapOf } from "../../render/colormaps";
@@ -68,6 +69,9 @@ import {
   transformTile,
 } from "./resultTransform";
 import { VariantTabs, valueInfo } from "./VariantTabs";
+
+const CouplingView = lazy(() => import("./CouplingView"));
+const EpochView = lazy(() => import("./EpochView"));
 
 const AXIS_CSS = 22;
 /** The heatmap's height as the user sets it, in CSS pixels: from the CSS minimum to 60 % of the window. */
@@ -232,9 +236,80 @@ function Heatmap({
   const dock = useStore((s) => s.resultDock);
   const rowPlotPosition = useStore((s) => s.rowPlotPosition);
   const [dragBadge, setDragBadge] = useState<{ label: string; snapped: boolean } | null>(null);
+  const [viewMode, setViewMode] = useState<"heatmap" | "coupling" | "epochs">("heatmap");
+  const [showQuality, setShowQuality] = useState(false);
+  const [qualityReport, setQualityReport] = useState<QualityReport | null>(null);
+  const [qualityLoading, setQualityLoading] = useState(false);
+
+  const isPairwise = useMemo(() => origLabels.some((l) => / (?:←|↔|&|<-|<->) /.test(l)), [origLabels]);
+  const fingerprint = useStore((s) =>
+    recordingId === null ? undefined : s.recordings[recordingId]?.fingerprint,
+  );
+  const userAnnotations = useStore((s) => (fingerprint ? s.annotations[fingerprint] : undefined));
+  const allAnnotations = useMemo(() => {
+    const recAnns = info?.annotations ?? [];
+    const usrAnns = userAnnotations ?? [];
+    return [...recAnns, ...usrAnns];
+  }, [info?.annotations, userAnnotations]);
+
+  // Reset sub-view to heatmap if switching to a variant that doesn't support coupling.
+  useEffect(() => {
+    if (viewMode === "coupling" && !isPairwise) setViewMode("heatmap");
+  }, [viewMode, isPairwise]);
+
+  // Run declarative raw-signal quality rules on demand when toggled on.
+  useEffect(() => {
+    if (!showQuality || recordingId === null) return;
+    const controller = new AbortController();
+    const repro = manifest.reproduction;
+    setQualityLoading(true);
+    engine
+      .quality(
+        recordingId,
+        {
+          window_length: repro.window_length_samples,
+          window_step: repro.window_step_samples,
+          start_sample: repro.request.time_range.start,
+          end_sample: repro.request.time_range.end,
+          channels: repro.selected_channel_indices,
+        },
+        controller.signal,
+      )
+      .then((report) => {
+        if (!controller.signal.aborted) {
+          setQualityReport(report);
+          setQualityLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setQualityLoading(false);
+      });
+    return () => controller.abort();
+  }, [showQuality, recordingId, manifest]);
+
+  // Map channel label -> quality entry for fast lookup when overlaying masks and gutter badges.
+  const qualityByLabel = useMemo(() => {
+    if (!showQuality || !qualityReport) return null;
+    const mapByLabel = new Map<string, { pos: number; excluded: boolean }>();
+    qualityReport.channels.forEach((ch, pos) => {
+      mapByLabel.set(ch.label, { pos, excluded: ch.excluded_line_noise });
+    });
+    return mapByLabel;
+  }, [showQuality, qualityReport]);
+
+  const noisyDispRows = useMemo(() => {
+    const set = new Set<number>();
+    if (!qualityByLabel) return set;
+    labels.forEach((label, disp) => {
+      if (channelsOf(label).some((ch) => qualityByLabel.get(ch)?.excluded)) set.add(disp);
+    });
+    return set;
+  }, [qualityByLabel, labels]);
+
   usePlotPointer(plot, recordingId);
 
   useEffect(() => {
+    if (viewMode !== "heatmap") return;
     const [plotEl, heatEl, marksEl, axisEl, gutterEl, problemEl, spokenEl] = [
       plot.current,
       heat.current,
@@ -436,6 +511,38 @@ function Heatmap({
         picked: state.pickedAnnotation,
       };
       drawMarks(marksCtx, { W, H, dpr, view, selection, cursorS, ...events, colors, over: true });
+
+      // Non-destructive quality mask overlay (line-noise excluded channels & saturated/flatline windows).
+      if (showQuality && qualityReport && qualityByLabel && windows > 0) {
+        marksCtx.save();
+        const order = source?.order ?? Array.from({ length: rows }, (_, i) => i);
+        const wStart = Math.max(0, Math.floor((view.t0 - c0) / step) - 1);
+        const wEnd = Math.min(windows - 1, Math.ceil((view.t1 - c0) / step) + 1);
+        for (let disp = 0; disp < rows; disp++) {
+          const orig = order[disp] ?? disp;
+          const chNames = channelsOf(origLabels[orig] ?? "");
+          const entries = chNames
+            .map((name) => qualityByLabel.get(name))
+            .filter((e): e is { pos: number; excluded: boolean } => e !== undefined);
+          if (entries.length === 0) continue;
+          const y0 = Math.round((disp * H) / rows);
+          const rh = Math.max(1, Math.round(((disp + 1) * H) / rows) - y0);
+          if (entries.some((e) => e.excluded)) {
+            marksCtx.fillStyle = "rgba(217, 119, 6, 0.24)";
+            marksCtx.fillRect(0, y0, W, rh);
+            continue;
+          }
+          marksCtx.fillStyle = "rgba(217, 119, 6, 0.36)";
+          for (let w = wStart; w <= wEnd; w++) {
+            const masked = entries.some((e) => qualityReport.window_mask[e.pos]?.[w]);
+            if (!masked) continue;
+            const x0 = Math.max(0, Math.floor(((centers[w] - halfS - view.t0) / span) * W));
+            const x1 = Math.min(W, Math.ceil(((centers[w] + halfS - view.t0) / span) * W));
+            if (x1 > x0) marksCtx.fillRect(x0, y0, Math.max(2, x1 - x0), rh);
+          }
+        }
+        marksCtx.restore();
+      }
 
       const outlineRow = (d: number, strokeStyle: string) => {
         const line = Math.max(1, Math.round(dpr));
@@ -676,6 +783,10 @@ function Heatmap({
     opts,
     groupOfRow,
     compareId,
+    viewMode,
+    showQuality,
+    qualityReport,
+    qualityByLabel,
   ]);
 
   const centers = manifest.window_centers_seconds;
@@ -881,6 +992,55 @@ function Heatmap({
             overrideScale={resolvedScale}
           />
         </Suspense>
+        {(isPairwise || allAnnotations.length > 0) && (
+          <div className={styles.toggles}>
+            <button
+              type="button"
+              className={styles.toggle}
+              data-pressed={viewMode === "heatmap" || undefined}
+              onClick={() => setViewMode("heatmap")}
+            >
+              Map
+            </button>
+            {isPairwise && (
+              <button
+                type="button"
+                className={styles.toggle}
+                data-pressed={viewMode === "coupling" || undefined}
+                onClick={() => setViewMode("coupling")}
+              >
+                Network
+              </button>
+            )}
+            {allAnnotations.length > 0 && (
+              <button
+                type="button"
+                className={styles.toggle}
+                data-pressed={viewMode === "epochs" || undefined}
+                onClick={() => setViewMode("epochs")}
+              >
+                Epochs
+              </button>
+            )}
+          </div>
+        )}
+        {recordingId !== null && (
+          <button
+            type="button"
+            className={controls.quiet}
+            aria-pressed={showQuality}
+            title="Overlay line-noise channel exclusions and saturated/flatline window masks"
+            onClick={() => setShowQuality((v) => !v)}
+          >
+            {showQuality
+              ? qualityLoading
+                ? "Quality…"
+                : qualityReport
+                  ? `Quality (${qualityReport.excluded_channels.length} ch)`
+                  : "Quality"
+              : "Quality"}
+          </button>
+        )}
         <ResultDisplayMenu resultId={resultId} variantId={variant.id} />
         <button
           type="button"
@@ -892,54 +1052,80 @@ function Heatmap({
           <X aria-hidden />
         </button>
       </div>
-      <Tabs.Panel
-        value={variant.id}
-        className={styles.panel}
-        data-dock={dock}
-        style={
-          {
-            "--rows": rows,
-            "--plot-height": !isSideDock && height ? `min(${height}px, 60vh)` : undefined,
-          } as CSSProperties
-        }
-      >
-        {rowPlotPosition === "above" && rowPlotNode}
-        <Gutter
-          ref={gutter}
-          labels={labels}
-          tints={tints}
-          rowOrder={rowOrder}
-          pinnedDisp={pinnedDispSet}
-          pinnedOrig={pinnedSet}
-          centers={centers}
-        />
-        <div className={styles.plot} ref={plot}>
-          <canvas ref={heat} className={styles.layer} aria-hidden data-heatmap />
-          <canvas ref={marks} className={styles.layer} aria-hidden />
-          {glProblem && (
-            <p className={styles.message} data-appear>
-              {glProblem}
-            </p>
-          )}
-          <Suspense
-            fallback={
-              <p role="status" className={styles.message}>
-                Building the zoomed-out levels of {displayName}
+      {viewMode === "coupling" ? (
+        <Suspense fallback={<p className={styles.message}>Loading coupling view…</p>}>
+          <CouplingView
+            resultId={resultId}
+            variantId={variant.id}
+            array={array}
+            rowLabels={origLabels}
+            centers={centers}
+            map={map}
+          />
+        </Suspense>
+      ) : viewMode === "epochs" ? (
+        <Suspense fallback={<p className={styles.message}>Loading epoch average…</p>}>
+          <EpochView
+            resultId={resultId}
+            variantId={variant.id}
+            array={array}
+            rowLabels={origLabels}
+            pinnedRows={pinnedOrigRows}
+            centers={centers}
+            annotations={allAnnotations}
+          />
+        </Suspense>
+      ) : (
+        <Tabs.Panel
+          value={variant.id}
+          className={styles.panel}
+          data-dock={dock}
+          style={
+            {
+              "--rows": rows,
+              "--plot-height": !isSideDock && height ? `min(${height}px, 60vh)` : undefined,
+            } as CSSProperties
+          }
+        >
+          {rowPlotPosition === "above" && rowPlotNode}
+          <Gutter
+            ref={gutter}
+            labels={labels}
+            tints={tints}
+            rowOrder={rowOrder}
+            pinnedDisp={pinnedDispSet}
+            pinnedOrig={pinnedSet}
+            noisyDisp={noisyDispRows}
+            centers={centers}
+          />
+          <div className={styles.plot} ref={plot}>
+            <canvas ref={heat} className={styles.layer} aria-hidden data-heatmap />
+            <canvas ref={marks} className={styles.layer} aria-hidden />
+            {glProblem && (
+              <p className={styles.message} data-appear>
+                {glProblem}
               </p>
-            }
-          >
-            <ArrayStatus loading={loading} onRetry={retry} />
-          </Suspense>
-          <p ref={problem} className={styles.problem} role="alert" hidden />
-          <p ref={spoken} className={styles.spoken} role="status" />
-          <HoverReadout ref={readout} />
-        </div>
-        {rowPlotPosition === "below" && rowPlotNode}
-        <span className={styles.unit} aria-hidden>
-          s
-        </span>
-        <canvas ref={axis} className={styles.axis} aria-hidden />
-      </Tabs.Panel>
+            )}
+            <Suspense
+              fallback={
+                <p role="status" className={styles.message}>
+                  Building the zoomed-out levels of {displayName}
+                </p>
+              }
+            >
+              <ArrayStatus loading={loading} onRetry={retry} />
+            </Suspense>
+            <p ref={problem} className={styles.problem} role="alert" hidden />
+            <p ref={spoken} className={styles.spoken} role="status" />
+            <HoverReadout ref={readout} />
+          </div>
+          {rowPlotPosition === "below" && rowPlotNode}
+          <span className={styles.unit} aria-hidden>
+            s
+          </span>
+          <canvas ref={axis} className={styles.axis} aria-hidden />
+        </Tabs.Panel>
+      )}
     </Tabs.Root>
   );
 }
@@ -955,9 +1141,10 @@ const Gutter = memo(function Gutter(props: {
   rowOrder: number[];
   pinnedDisp: Set<number>;
   pinnedOrig: Set<number>;
+  noisyDisp: Set<number>;
   centers: number[];
 }) {
-  const { labels, tints, rowOrder, pinnedDisp, pinnedOrig, centers } = props;
+  const { labels, tints, rowOrder, pinnedDisp, pinnedOrig, noisyDisp, centers } = props;
   const rows = labels.length;
   const [focusRow, setFocusRow] = useState(0);
   const focusable = Math.min(focusRow, rows - 1);
@@ -998,8 +1185,13 @@ const Gutter = memo(function Gutter(props: {
               type="button"
               className={styles.rowButton}
               data-row={r}
+              data-noisy={noisyDisp.has(r) || undefined}
               aria-pressed={isPinned}
-              title="Click to plot row; Shift-click to overlay up to 4 rows"
+              title={
+                noisyDisp.has(r)
+                  ? "Flagged for line noise; click to plot row"
+                  : "Click to plot row; Shift-click to overlay up to 4 rows"
+              }
               tabIndex={r === focusable ? 0 : -1}
               onFocus={() => setFocusRow(r)}
               onClick={(event) => {

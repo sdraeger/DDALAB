@@ -13,6 +13,7 @@
 use dda_rs::blocks::{
     block_of, gpu_sums_reference, plan_blocks, run_block, validate_request, GpuBlockJob,
 };
+use dda_rs::classify::{select as classify_select, SearchConfig as ClassifyConfig, Segment};
 use dda_rs::document::{build_manifest, bundle_layout, encode_block, BundleLayout, Provenance};
 use dda_rs::io::edit::{edit, metadata, Metadata};
 use dda_rs::io::{open_referenced, BlockCache, BlockPool, ByteSource, FileSet, Reader, Reference};
@@ -754,5 +755,116 @@ pub unsafe extern "C" fn ddalab_gpu_reference(
         let (_, plan, data_words) = GpuBlockJob::prepare(&*reader, &request, &block)?
             .ok_or_else(|| invalid("this block runs on the CPU".to_string()))?;
         Ok(u32_le_bytes(&gpu_sums_reference(&plan, &data_words)))
+    })())
+}
+
+#[derive(Deserialize)]
+struct WasmSegmentSpec {
+    label: String,
+    group: String,
+    start_s: f64,
+    end_s: f64,
+}
+
+#[derive(Deserialize)]
+struct WasmClassifyRequest {
+    segments: Vec<WasmSegmentSpec>,
+    /// Indices into the recording's display (`analysis_channels`) list.
+    channels: Vec<usize>,
+    config: ClassifyConfig,
+    #[serde(default = "default_top")]
+    top: usize,
+}
+
+fn default_top() -> usize {
+    8
+}
+
+/// Runs DDA structure selection & LDA classification (`dda_rs::classify::select`) on labeled time spans of `handle`.
+///
+/// # Safety
+/// `req_ptr` and `req_len` name a UTF-8 JSON buffer the host wrote.
+#[no_mangle]
+pub unsafe extern "C" fn ddalab_classify(handle: u32, req_ptr: u32, req_len: u32) -> u64 {
+    json_reply((|| {
+        let reader = recording(handle)?;
+        let info = reader.info();
+        let req: WasmClassifyRequest = parse(input(req_ptr, req_len), "classify request")?;
+        if req.channels.is_empty() {
+            return Err(invalid("choose at least one channel to separate states".into()));
+        }
+        let analysis = info.analysis_channels();
+        let mut abs_channels = Vec::with_capacity(req.channels.len());
+        let mut names = Vec::with_capacity(req.channels.len());
+        for &c in &req.channels {
+            let &abs = analysis
+                .get(c)
+                .ok_or_else(|| invalid(format!("channel index {c} is out of range")))?;
+            abs_channels.push(abs);
+            names.push(info.channels[abs].label.clone());
+        }
+        let rate = info.sample_rate_hz;
+        let total = info.sample_count;
+        let file = info
+            .input_files
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "recording".to_string());
+        let mut segments = Vec::with_capacity(req.segments.len());
+        for spec in &req.segments {
+            if !(spec.start_s.is_finite() && spec.end_s.is_finite() && spec.end_s > spec.start_s) {
+                return Err(invalid(format!(
+                    "segment {} has an invalid range {}..{} s",
+                    spec.label, spec.start_s, spec.end_s
+                )));
+            }
+            let row0 = (spec.start_s.max(0.0) * rate).floor() as u64;
+            let row1 = ((spec.end_s * rate).ceil() as u64).min(total);
+            if row1 <= row0 {
+                return Err(invalid(format!(
+                    "segment {} ({:.2}..{:.2} s) has no samples",
+                    spec.label, spec.start_s, spec.end_s
+                )));
+            }
+            let n_rows = (row1 - row0) as usize;
+            let samples = reader.read_rows(&abs_channels, row0, n_rows)?;
+            segments.push(Segment {
+                label: spec.label.clone(),
+                group: spec.group.clone(),
+                source: format!("{file}@{:.2}-{:.2}s", spec.start_s, spec.end_s),
+                samples,
+            });
+        }
+        let report = classify_select(&segments, names, req.config, req.top.max(1))?;
+        serde_json::to_value(&report).map_err(|e| invalid(e.to_string()))
+    })())
+}
+
+/// Evaluates declarative raw-signal quality rules (line-noise ratio, saturation/flatline window mask) on `handle`.
+///
+/// # Safety
+/// `req_ptr` and `req_len` name a UTF-8 JSON buffer (`QualityConfig`) the host wrote.
+#[no_mangle]
+pub unsafe extern "C" fn ddalab_quality(handle: u32, req_ptr: u32, req_len: u32) -> u64 {
+    json_reply((|| {
+        let reader = recording(handle)?;
+        let cfg: dda_rs::quality::QualityConfig = parse(input(req_ptr, req_len), "quality config")?;
+        let report = dda_rs::quality::evaluate_reader_quality(&*reader, &cfg)?;
+        serde_json::to_value(&report).map_err(|e| invalid(e.to_string()))
+    })())
+}
+
+/// Computes a 2D delay-space fit-error landscape (`tau1` vs `tau2`) over a viewport span of `handle`.
+///
+/// # Safety
+/// `req_ptr` and `req_len` name a UTF-8 JSON buffer (`DelayLandscapeRequest`) the host wrote.
+#[no_mangle]
+pub unsafe extern "C" fn ddalab_delay_landscape(handle: u32, req_ptr: u32, req_len: u32) -> u64 {
+    json_reply((|| {
+        let reader = recording(handle)?;
+        let req: dda_rs::landscape::DelayLandscapeRequest =
+            parse(input(req_ptr, req_len), "delay landscape request")?;
+        let result = dda_rs::landscape::compute_reader_delay_landscape(&*reader, &req)?;
+        serde_json::to_value(&result).map_err(|e| invalid(e.to_string()))
     })())
 }

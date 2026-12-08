@@ -34,6 +34,8 @@ export interface Shortcut {
 
 /** The application menu's shortcuts, by command: none that a browser keeps for itself (⌘W, ⌘Q, ⌘T, ⌘L, ⌘N). */
 export const SHORTCUTS = {
+  commandPalette: { key: "K", does: "Open command palette" },
+  focusCanvas: { key: "F", shift: true, does: "Focus canvas (hide or show sidebars)" },
   openFiles: { key: "O", does: "Open files" },
   openFolder: { key: "O", shift: true, does: "Open a folder" },
   exportProject: { key: "E", shift: true, does: "Export the open tabs as a project" },

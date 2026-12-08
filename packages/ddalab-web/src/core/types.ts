@@ -251,3 +251,151 @@ export interface ManifestExtras {
   /** Where the run computed, when not the CPU alone: "webgpu". */
   compute_device?: string;
 }
+
+/** One labeled time span of an open recording for DDA structure selection / state separation. */
+export interface ClassifySegmentSpec {
+  label: string;
+  group: string;
+  start_s: number;
+  end_s: number;
+}
+
+export interface ClassifySearchConfig {
+  wl: number;
+  ws: number;
+  dm: number;
+  order: number;
+  n_terms: number;
+  delays: number[];
+  delay_range: [number, number];
+  folds: number;
+  shrinkage: number;
+  nested: boolean;
+}
+
+export interface ClassifyRequest {
+  segments: ClassifySegmentSpec[];
+  channels: number[];
+  config: ClassifySearchConfig;
+  top?: number;
+}
+
+export interface ClassifyStructure {
+  terms: number[];
+  delays: number[];
+}
+
+export interface ClassifyScored {
+  structure: ClassifyStructure;
+  score: number;
+}
+
+export interface ClassifyLda {
+  classes: string[];
+  mean: number[];
+  scale: number[];
+  weights: number[][];
+  bias: number[];
+}
+
+export interface ClassifyModel {
+  structure: ClassifyStructure;
+  wl: number;
+  ws: number;
+  dm: number;
+  order: number;
+  channels: string[];
+  feature_names: string[];
+  lda: ClassifyLda;
+}
+
+export interface ClassifyReport {
+  classes: string[];
+  segments_per_class: Record<string, number>;
+  groups: number;
+  folds: number;
+  config: ClassifySearchConfig;
+  ranking: ClassifyScored[];
+  best: ClassifyStructure;
+  search_score: number;
+  nested_score: number | null;
+  confusion: number[][];
+  model: ClassifyModel;
+  segments: { source: string; label: string; group: string }[];
+}
+
+/** An in-memory viewport DDA preview: no OPFS writes, aligned with the waveform's visible span. */
+export interface PreviewResult {
+  variant: string;
+  rows: number;
+  windows: number;
+  /** Row-major `[row * windows + w]` Q values (Float32). */
+  q: Float32Array;
+  /** Optional row-major fit error values (Float32). */
+  fitError: Float32Array | null;
+  /** First and last window center in seconds (recording time). */
+  t0: number;
+  t1: number;
+  /** Elapsed compute time in milliseconds inside the worker. */
+  elapsedMs: number;
+}
+
+/** Declarative raw-signal quality rules (`dda_rs::quality::QualityConfig`). */
+export interface QualityConfig {
+  line_freq_hz?: number;
+  line_band_half_width_hz?: number;
+  broadband_low_hz?: number;
+  broadband_high_hz?: number;
+  max_line_power_ratio?: number;
+  min_window_std_ratio?: number;
+  window_length: number;
+  window_step: number;
+  start_sample?: number;
+  end_sample?: number;
+  channels?: number[];
+}
+
+export interface ChannelQualityReport {
+  channel_index: number;
+  label: string;
+  line_power_ratio: number;
+  excluded_line_noise: boolean;
+  median_window_std: number;
+  masked_window_count: number;
+  flatline_window_count: number;
+}
+
+export interface QualityReport {
+  sample_rate_hz: number;
+  total_windows: number;
+  excluded_channels: number[];
+  channels: ChannelQualityReport[];
+  /** `[channelPos][windowIdx]`: `true` when window is masked (saturation, flatline, or non-finite). */
+  window_mask: boolean[][];
+}
+
+/** 2D delay-space sweep (`dda_rs::landscape::DelayLandscapeRequest`). */
+export interface DelayLandscapeRequest {
+  channels: number[];
+  start_sample: number;
+  end_sample: number;
+  window_length: number;
+  window_step: number;
+  dm?: number;
+  order?: number;
+  model_terms?: number[];
+  delay_min?: number;
+  delay_max?: number;
+}
+
+export interface DelayLandscapeResult {
+  delays: number[];
+  /** `[i][j]` mean ST fit error `rho` for `(delays[i], delays[j])` when `i < j`, `null` otherwise. */
+  mean_fit_error: (number | null)[][];
+  /** `[i][j]` mean ST `a1` for `(delays[i], delays[j])` when `i < j`, `null` otherwise. */
+  mean_q: (number | null)[][];
+  best_pair: [number, number];
+  min_fit_error: number;
+  windows: number;
+  elapsed_ms: number;
+}

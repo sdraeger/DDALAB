@@ -9,6 +9,7 @@ import SlidersHorizontal from "lucide-react/dist/esm/icons/sliders-horizontal.mj
 import { type ReactNode, useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { AnnotateButton } from "../features/annotations/Annotate";
+import { LiveLens } from "../features/viewer/LiveLens";
 import { Overview } from "../features/viewer/Overview";
 import { Units } from "../features/viewer/Readouts";
 import { WaveformCanvas } from "../features/viewer/WaveformCanvas";
@@ -34,12 +35,15 @@ import { SelectField } from "./SelectField";
 import { IconButton } from "./Shell";
 import styles from "./Shell.module.css";
 
-/** The overview and the waveform of recording `id`. */
+/** The overview, waveform, and optional Live Viewport DDA Lens of recording `id`. */
 export function Plots({ id }: { id: string }) {
+  const liveLens = useStore((s) => s.liveLens);
+  const primary = useStore((s) => s.activeRecordingId === id);
   return (
     <>
       <Overview key={`overview-${id}`} recordingId={id} />
       <WaveformCanvas key={id} recordingId={id} />
+      {liveLens && primary && <LiveLens key={`lens-${id}`} recordingId={id} />}
     </>
   );
 }

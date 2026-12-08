@@ -561,6 +561,15 @@ impl Reader for EdfReader {
         Ok(out)
     }
 
+    fn read_columns(&self, channels: &[usize], row0: u64, rows: usize) -> Result<Vec<Vec<f64>>> {
+        let mut out = vec![vec![0.0; rows]; channels.len()];
+        self.decode(channels, row0, rows, |row, k, raw| {
+            let channel = &self.info.channels[channels[k]];
+            out[k][row] = raw as f64 * channel.gain + channel.offset;
+        })?;
+        Ok(out)
+    }
+
     /// Onsets are seconds from sample 0: each TAL onset minus the first record's timekeeping onset.
     fn scan_annotations(&self) -> Result<(Vec<Annotation>, Vec<String>)> {
         let mut annotations = Vec::new();

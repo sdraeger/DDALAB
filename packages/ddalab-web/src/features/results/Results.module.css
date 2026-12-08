@@ -801,3 +801,147 @@
 .panel[data-dock="right"] .plot {
   height: 100%;
 }
+
+.rowButton[data-noisy] {
+  color: #b45309;
+  text-decoration: underline dotted #d97706;
+}
+
+.subView {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--ground);
+  min-height: 196px;
+}
+
+.subBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-small);
+}
+
+.subTitle {
+  font-weight: var(--weight-strong);
+  color: var(--ink);
+}
+
+.subControl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.subControl input[type="range"] {
+  width: 84px;
+  accent-color: var(--primary);
+}
+
+.subSelect {
+  height: 24px;
+  padding: 0 6px;
+  border: var(--hairline-width) solid var(--hairline);
+  border-radius: var(--radius-small);
+  background: var(--ground);
+  color: var(--ink);
+  font: inherit;
+}
+
+.subMeta {
+  margin-left: auto;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.couplingGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 220px;
+  gap: var(--space-3);
+  align-items: center;
+  min-height: 180px;
+}
+
+.matrixWrap {
+  overflow: auto;
+  max-height: 220px;
+}
+
+.couplingMatrix {
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.couplingMatrix th {
+  padding: 2px 4px;
+  color: var(--muted);
+  font-weight: var(--weight-medium);
+  max-width: 52px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.couplingMatrix td {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--chrome);
+}
+
+.matrixCellBtn {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.networkSvg {
+  width: 220px;
+  height: 220px;
+  justify-self: center;
+}
+
+.networkNode {
+  fill: var(--ink);
+}
+
+.networkLabel {
+  fill: var(--muted);
+  font-family: var(--font-mono);
+}
+
+.epochLegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.epochLegendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ink);
+  font-size: 11px;
+}
+
+.epochLegendItem i {
+  display: inline-block;
+  width: 9px;
+  height: 3px;
+  border-radius: 2px;
+}
+
+.epochSvg {
+  width: 100%;
+  max-height: 190px;
+  display: block;
+}

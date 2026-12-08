@@ -117,6 +117,20 @@ pub trait Reader: Send + Sync {
     /// `rows` rows from `row0` as `[row][channel]`, physical SI values.
     fn read_rows(&self, channels: &[usize], row0: u64, rows: usize) -> Result<Vec<Vec<f64>>>;
 
+    /// `rows` samples from `row0` as `[channel][row]` (channel-major contiguous), physical SI values.
+    /// Format readers whose on-disk layout decodes directly per sample override this to avoid
+    /// row-major allocation and transposition.
+    fn read_columns(&self, channels: &[usize], row0: u64, rows: usize) -> Result<Vec<Vec<f64>>> {
+        let row_major = self.read_rows(channels, row0, rows)?;
+        let mut cols = vec![vec![0.0_f64; row_major.len()]; channels.len()];
+        for (r, row) in row_major.iter().enumerate() {
+            for (c, &v) in row.iter().enumerate() {
+                cols[c][r] = v;
+            }
+        }
+        Ok(cols)
+    }
+
     /// The stored samples, uncalibrated, row-major into `out` (`rows * channels.len()` values).
     fn read_raw_f32(
         &self,

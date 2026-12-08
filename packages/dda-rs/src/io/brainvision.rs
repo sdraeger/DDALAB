@@ -404,6 +404,16 @@ impl Reader for BrainVisionReader {
         Ok(out)
     }
 
+    fn read_columns(&self, channels: &[usize], row0: u64, rows: usize) -> Result<Vec<Vec<f64>>> {
+        self.info.check_read(channels, row0, rows)?;
+        let mut out = vec![vec![0.0; rows]; channels.len()];
+        self.decode(channels, row0, rows, |row, k, raw| {
+            let channel = &self.info.channels[channels[k]];
+            out[k][row] = raw * channel.gain + channel.offset;
+        })?;
+        Ok(out)
+    }
+
     fn read_raw_f32(
         &self,
         channels: &[usize],

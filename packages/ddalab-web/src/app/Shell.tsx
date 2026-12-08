@@ -41,9 +41,10 @@ import { useAnnotationKeys } from "../features/annotations/Annotate";
 import { ResultBoundary } from "../features/history/ResultBoundary";
 import { Inspector } from "../features/inspector/Inspector";
 import { BatchAnnouncer, BatchStatus } from "../features/library/BatchStatus";
-import { LibraryRail } from "../features/library/LibraryRail";
+import { LibraryRail, railActions } from "../features/library/LibraryRail";
 import { preload } from "../features/results/loads";
 import { LocalData } from "../features/settings/LocalData";
+import { printed, SHORTCUTS } from "../features/tabs/keys";
 import { DetachedNote, TabPanel, TabStrip } from "../features/tabs/TabStrip";
 import { useViewerKeys } from "../features/viewer/useViewerKeys";
 import {
@@ -51,6 +52,7 @@ import {
   closeSplitRecording,
   openResult,
   type PhoneView,
+  setCommandPaletteOpen,
   setPanelDrag,
   setResultDock,
   setSplitRecording,
@@ -76,6 +78,7 @@ const Calibration = lazy(loadCalibration);
 const loadAbout = () => import("../features/settings/About");
 const About = lazy(loadAbout);
 const ResultPanel = lazy(() => import("../features/results/ResultPanel"));
+const CommandPalette = lazy(() => import("../features/command/CommandPalette"));
 // A chunk that does not load leaves the mark and wordmark without their menu; the bar's own controls stay.
 const AppMenu = lazy(() => import("./AppMenu").catch(() => ({ default: Brand })));
 
@@ -144,6 +147,7 @@ export function Shell() {
   const activeTab = useStore((s) => s.activeTab);
   // A batch's status takes the run-status slot while it runs.
   const batching = useStore((s) => s.batch?.status === "running");
+  const commandPaletteOpen = useStore((s) => s.commandPaletteOpen);
   useViewerKeys();
   useAnnotationKeys();
 
@@ -332,6 +336,11 @@ export function Shell() {
           </Activity>
         </aside>
         <UpdateNotice />
+        {commandPaletteOpen && (
+          <Suspense fallback={null}>
+            <CommandPalette />
+          </Suspense>
+        )}
         <nav className={styles.views} aria-label="Views">
           <ViewButton view="library" label="Library" icon={<Library aria-hidden />} />
           <ViewButton view="waveform" label="Waveform" icon={<AudioWaveform aria-hidden />} />
@@ -611,9 +620,7 @@ function WorkspaceCanvas(props: { id: string | null; activeTab: string | null; r
           <ShownResult recordingId={null} />
         </div>
       ) : (
-        <p className={`${styles.empty} ${styles.waveform}`} data-appear>
-          Open a recording from the library, or drop its files or folder anywhere in this window.
-        </p>
+        <StarterScreen />
       )}
       {panelDrag && dropZone && (
         <div className={styles.dropOverlay} aria-hidden>
@@ -721,6 +728,68 @@ function Brand() {
 
 function ViewerMissing() {
   return <p className={styles.empty}>The viewer did not load. Reload the page to see the recording.</p>;
+}
+
+/** Calm scientific starter screen shown before any recording or result is open. */
+function StarterScreen() {
+  const [loadingSample, setLoadingSample] = useState(false);
+  const [sampleError, setSampleError] = useState<string | null>(null);
+
+  const openSample = async () => {
+    if (loadingSample) return;
+    setLoadingSample(true);
+    setSampleError(null);
+    try {
+      const [{ DEMO, linkedInput, parseDeepLink }, { openInput }] = await Promise.all([
+        import("../features/openneuro/deepLink"),
+        import("./recordings"),
+      ]);
+      const link = parseDeepLink(DEMO);
+      if (!link) throw new Error("Sample link is unavailable");
+      await openInput(await linkedInput(link));
+    } catch (err) {
+      setSampleError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingSample(false);
+    }
+  };
+
+  return (
+    <div className={`${styles.starter} ${styles.waveform}`} data-appear>
+      <div className={styles.starterInner}>
+        <p className={styles.starterLead}>
+          Open a recording from the library, or drop its files or folder anywhere in this window.
+        </p>
+        <div className={styles.starterActions}>
+          <button type="button" className={controls.primary} onClick={() => railActions.openFiles()}>
+            Choose recording files…
+          </button>
+          <button type="button" className={controls.button} onClick={() => railActions.openFolder()}>
+            Browse a folder…
+          </button>
+          <button
+            type="button"
+            className={controls.button}
+            disabled={loadingSample}
+            onClick={() => void openSample()}
+          >
+            {loadingSample ? "Loading sample…" : "Try sample iEEG (ds003029)"}
+          </button>
+        </div>
+        <div className={styles.starterHints}>
+          <button type="button" className={controls.quiet} onClick={() => setCommandPaletteOpen(true)}>
+            Command palette ({printed(SHORTCUTS.commandPalette)})
+          </button>
+          <span className={styles.starterMeta}>EDF / EDF+ · BrainVision · BIDS · CSV · OpenNeuro</span>
+        </div>
+        {sampleError && (
+          <p role="alert" className={styles.starterError}>
+            Could not stream sample recording: {sampleError}
+          </p>
+        )}
+      </div>
+    </div>
+  );
 }
 
 /** An icon-only button: its label is its accessible name and its tooltip. */

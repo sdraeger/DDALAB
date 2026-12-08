@@ -4,9 +4,10 @@
 // button; a batch on an OpenNeuro snapshot walks its folder there again. Once the batch resumes, its row takes the
 // focus the button had.
 
+import BarChart3 from "lucide-react/dist/esm/icons/bar-chart-3.mjs";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right.mjs";
 import Download from "lucide-react/dist/esm/icons/download.mjs";
-import { type ChangeEvent, type ReactNode, useId, useRef, useState } from "react";
+import { type ChangeEvent, lazy, type ReactNode, Suspense, useId, useRef, useState } from "react";
 import { exportBatch, reattach, resumeBatch } from "../../app/batch";
 import { useDownload } from "../../app/download";
 import { MiddleText } from "../../app/MiddleText";
@@ -21,6 +22,8 @@ import { Time } from "./Time";
 
 type DirectoryPicker = (options: { mode: "read" }) => Promise<FileSystemDirectoryHandle>;
 
+const BatchSummary = lazy(() => import("./BatchSummary"));
+
 const fileName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 
 export function BatchEntry(props: {
@@ -31,6 +34,7 @@ export function BatchEntry(props: {
   const { batch } = props;
   const id = useId();
   const [open, setOpen] = useState(false);
+  const [summaryOpen, setSummaryOpen] = useState(false);
   const [choose, setChoose] = useState(false);
   // Why the resume did not go through.
   const [error, setError] = useState<string>();
@@ -132,17 +136,28 @@ export function BatchEntry(props: {
         )}
         <div className={styles.actions}>
           {ok > 0 && (
-            // aria-disabled keeps the keyboard on it while a second click does nothing.
-            <button
-              type="button"
-              className={controls.button}
-              aria-disabled={exporting || undefined}
-              aria-describedby={exporting ? `${id}-preparing` : undefined}
-              onClick={save}
-            >
-              <Download aria-hidden />
-              Export batch
-            </button>
+            <>
+              <button
+                type="button"
+                className={controls.button}
+                aria-pressed={summaryOpen}
+                onClick={() => setSummaryOpen((v) => !v)}
+              >
+                <BarChart3 aria-hidden />
+                Cohort summary
+              </button>
+              {/* aria-disabled keeps the keyboard on it while a second click does nothing. */}
+              <button
+                type="button"
+                className={controls.button}
+                aria-disabled={exporting || undefined}
+                aria-describedby={exporting ? `${id}-preparing` : undefined}
+                onClick={save}
+              >
+                <Download aria-hidden />
+                Export batch
+              </button>
+            </>
           )}
           {resumable && (
             // One button: its label and action follow the step, and focus stays on it.
@@ -157,6 +172,11 @@ export function BatchEntry(props: {
             </button>
           )}
         </div>
+        {summaryOpen && ok > 0 && (
+          <Suspense fallback={<p className={styles.note}>Loading cohort summary…</p>}>
+            <BatchSummary batch={batch} />
+          </Suspense>
+        )}
         {choose && (
           <p className={styles.note}>
             Choose {batch.root || "the folder"} again to run its {batch.paths.length - batch.results.length}{" "}

@@ -25,7 +25,7 @@ use regression_batch::{solve_basic_windows, BasicJobs, BasicSolver, MAX_WINDOWS_
 use serde::{Deserialize, Serialize};
 use solver::{
     bic_like_score, build_channel_regression_window_with_inputs, circular_shift_series,
-    compute_de_value, empirical_significance_confidence, greedy_sparse_unique_improvements,
+    compute_de_value, empirical_significance_confidence, greedy_sparse_unique_improvements_cached,
     solve_channel_with_inputs, solve_channel_with_surrogate_inputs, solve_channels_parallel,
     solve_temporally_regularized_windows, solve_zipped_parallel, synchronization_value,
 };
@@ -255,6 +255,17 @@ pub fn run_request_on_device(
     Runner { device }.run(request, samples, channel_labels, on_progress, None)
 }
 
+/// Runs `request` directly on channel-major `columns[channel][sample]` without row-major allocation or transpose.
+pub fn run_request_on_columns(
+    request: &DDARequest,
+    columns: Vec<Vec<f64>>,
+    channel_labels: Option<&[String]>,
+    device: ComputeDevice,
+    on_progress: Option<&mut dyn FnMut(&PureRustProgress)>,
+) -> Result<DDAResult> {
+    Runner { device }.run_columns(request, columns, channel_labels, on_progress)
+}
+
 /// Runs `request` on `samples` using already-solved basic-flavor windows (used by `blocks::GpuBlockJob::finish`).
 pub(crate) fn run_request_with_precomputed_basic(
     request: &DDARequest,
@@ -348,28 +359,91 @@ struct Runner {
     device: ComputeDevice,
 }
 
+enum InputMatrix<'a> {
+    Rows(&'a [Vec<f64>]),
+    Columns(Vec<Vec<f64>>),
+}
+
 impl Runner {
     fn run(
         &self,
         request: &DDARequest,
         samples: &[Vec<f64>],
         channel_labels: Option<&[String]>,
+        on_progress: Option<&mut dyn FnMut(&PureRustProgress)>,
+        precomputed: Option<ExternalGpuBasic>,
+    ) -> Result<DDAResult> {
+        self.run_impl(
+            request,
+            InputMatrix::Rows(samples),
+            channel_labels,
+            on_progress,
+            precomputed,
+        )
+    }
+
+    fn run_columns(
+        &self,
+        request: &DDARequest,
+        columns: Vec<Vec<f64>>,
+        channel_labels: Option<&[String]>,
+        on_progress: Option<&mut dyn FnMut(&PureRustProgress)>,
+    ) -> Result<DDAResult> {
+        self.run_impl(
+            request,
+            InputMatrix::Columns(columns),
+            channel_labels,
+            on_progress,
+            None,
+        )
+    }
+
+    fn run_impl(
+        &self,
+        request: &DDARequest,
+        input: InputMatrix<'_>,
+        channel_labels: Option<&[String]>,
         mut on_progress: Option<&mut dyn FnMut(&PureRustProgress)>,
         precomputed: Option<ExternalGpuBasic>,
     ) -> Result<DDAResult> {
-        let dataset = checked_dataset(request, samples, channel_labels)?;
+        let (dataset_rows, dataset_cols, resolved_labels) = match &input {
+            InputMatrix::Rows(samples) => {
+                let ds = checked_dataset(request, samples, channel_labels)?;
+                (ds.rows, ds.cols, ds.channel_labels)
+            }
+            InputMatrix::Columns(cols) => {
+                if cols.is_empty() || cols[0].is_empty() {
+                    return Err(DDAError::InvalidParameter(
+                        "Input data matrix cannot be empty".to_string(),
+                    ));
+                }
+                let n_cols = cols.len();
+                let n_rows = cols[0].len();
+                if cols.iter().any(|c| c.len() != n_rows) {
+                    return Err(DDAError::InvalidParameter(
+                        "All input channels must have equal sample count".to_string(),
+                    ));
+                }
+                crate::blocks::validate_request(request, n_cols)?;
+                let labels = match channel_labels {
+                    Some(labels) if labels.len() == n_cols => labels.to_vec(),
+                    _ => (0..n_cols).map(|i| format!("Ch{}", i + 1)).collect(),
+                };
+                (n_rows, n_cols, labels)
+            }
+        };
         let variant_mode = VariantMode::from_request(request);
         let model = ModelSpec::from_request(request)?;
-        let bounds = AnalysisBounds::from_request(request, dataset.rows)?;
-        let st_channels = resolve_variant_selected_channels(request, dataset.cols, "ST");
-        let de_channels = resolve_variant_selected_channels(request, dataset.cols, "DE");
-        let sy_channels = resolve_variant_selected_channels(request, dataset.cols, "SY");
-        let ct_groups = resolve_ct_groups(request, dataset.cols);
-        let de_groups = resolve_de_groups(request, dataset.cols, &de_channels);
-        let cd_pairs = resolve_cd_pairs(request, dataset.cols);
-        let ccd_pairs = resolve_ccd_pairs(request, dataset.cols);
+        let bounds = AnalysisBounds::from_request(request, dataset_rows)?;
+        let st_channels = resolve_variant_selected_channels(request, dataset_cols, "ST");
+        let de_channels = resolve_variant_selected_channels(request, dataset_cols, "DE");
+        let sy_channels = resolve_variant_selected_channels(request, dataset_cols, "SY");
+        let ct_groups = resolve_ct_groups(request, dataset_cols);
+        let de_groups = resolve_de_groups(request, dataset_cols, &de_channels);
+        let cd_pairs = resolve_cd_pairs(request, dataset_cols);
+        let ccd_pairs = resolve_ccd_pairs(request, dataset_cols);
         let ccd_conditioning_strategy = resolve_ccd_conditioning_strategy(request);
-        let ccd_candidate_channels = resolve_ccd_candidate_channels(request, dataset.cols);
+        let ccd_candidate_channels = resolve_ccd_candidate_channels(request, dataset_cols);
         let ccd_surrogate_shifts = resolve_ccd_surrogate_shifts(request);
         let ccd_temporal_lambda = resolve_ccd_temporal_lambda(request).unwrap_or(0.25);
         let ccd_max_active_sources = resolve_ccd_max_active_sources(request).unwrap_or(3);
@@ -466,22 +540,48 @@ impl Runner {
             })
             .collect();
 
-        // Pre-transpose the full span needed by all windows (up to `dataset.rows`, since the last window
+        // Pre-transpose the full span needed by all windows (up to `dataset_rows`, since the last window
         // can read up to `model.span()` rows even when `bounds.len == span - 1`).
         let needed_rows = num_windows
             .saturating_sub(1)
             .saturating_mul(model.window_step)
             .saturating_add(native_window_marker)
-            .min(dataset.rows.saturating_sub(bounds.start));
-        let column_dataset = (precomputed.is_none() || enabled_ccd_core || enabled_trccd).then(|| {
-            ColumnDataset::from_rows(
-                dataset.samples,
-                bounds.start,
-                needed_rows,
-                dataset.cols,
-                model.dm,
-            )
-        });
+            .min(dataset_rows.saturating_sub(bounds.start));
+        let filter_spec = crate::preprocessing::FilterSpec::from_options(&request.preprocessing_options);
+        // Retain raw row slice only if CCDSTAB needs recursive perturbed runs.
+        let (rows_for_stab, column_dataset) = match input {
+            InputMatrix::Rows(samples) => {
+                let col_ds = (precomputed.is_none() || enabled_ccd_core || enabled_trccd).then(|| {
+                    let mut c = ColumnDataset::from_rows(
+                        samples,
+                        bounds.start,
+                        needed_rows,
+                        dataset_cols,
+                        model.dm,
+                    );
+                    if filter_spec.is_active() {
+                        if let Some(rate) = request.sampling_rate {
+                            c.transform_channels(|ch| {
+                                crate::preprocessing::filtfilt_channel(ch, filter_spec, rate)
+                            });
+                        }
+                    }
+                    c
+                });
+                (Some(samples), col_ds)
+            }
+            InputMatrix::Columns(cols) => {
+                let mut c = ColumnDataset::from_columns(cols, bounds.start, needed_rows, model.dm);
+                if filter_spec.is_active() {
+                    if let Some(rate) = request.sampling_rate {
+                        c.transform_channels(|ch| {
+                            crate::preprocessing::filtfilt_channel(ch, filter_spec, rate)
+                        });
+                    }
+                }
+                (None, Some(c))
+            }
+        };
 
         let prepared_windows = if needs_all_windows {
             let col_ds = column_dataset.as_ref().expect("built when needs_all_windows");
@@ -532,7 +632,7 @@ impl Runner {
         let sy_rows = sy_pairs.len() * (1 + usize::from(variant_mode.sy_mode == 2));
         let mut sy_matrix = empty_result_matrix(enabled_sy, sy_rows, num_windows);
         let basic_jobs = BasicJobs {
-            channel_count: dataset.cols,
+            channel_count: dataset_cols,
             st_channels: if enabled_st || enabled_cd || enabled_de {
                 &analysis_channels
             } else {
@@ -571,6 +671,8 @@ impl Runner {
         // CCD and MVCCD are solved a chunk of windows at a time in parallel, like the basic jobs: with few pairs the
         // pairs alone leave most threads idle.
         let ccd_window = |prepared: &PreparedWindow| {
+            let gram_cache = (!ccd_full_model_reuse || enabled_mvccd)
+                .then(|| normal_equations::WindowChannelGramCache::compute(prepared, &model));
             let ccd = if ccd_full_model_reuse {
                 solve_all_selected_ccd_values_with_full_model_reuse(
                     prepared,
@@ -584,16 +686,25 @@ impl Runner {
                     &ccd_pairs,
                     &ccd_pair_conditioning_sets,
                     |(pair, confounds)| {
-                        let baseline =
-                            solve_channel_with_inputs(prepared, pair[0], confounds, &model);
+                        let baseline = gram_cache
+                            .as_ref()
+                            .and_then(|c| c.solve_subset(pair[0], confounds))
+                            .unwrap_or_else(|| {
+                                solve_channel_with_inputs(prepared, pair[0], confounds, &model)
+                            });
                         let mut conditioned_inputs = confounds.clone();
                         conditioned_inputs.push(pair[1]);
-                        let conditioned = solve_channel_with_inputs(
-                            prepared,
-                            pair[0],
-                            &conditioned_inputs,
-                            &model,
-                        );
+                        let conditioned = gram_cache
+                            .as_ref()
+                            .and_then(|c| c.solve_subset(pair[0], &conditioned_inputs))
+                            .unwrap_or_else(|| {
+                                solve_channel_with_inputs(
+                                    prepared,
+                                    pair[0],
+                                    &conditioned_inputs,
+                                    &model,
+                                )
+                            });
                         let observed = legacy_rmse_gain_from_rmse(baseline.rmse, conditioned.rmse);
                         let log_mse_ratio = log_mse_ratio_from_rmse(
                             baseline.rmse,
@@ -613,23 +724,41 @@ impl Runner {
                                 }
                             };
                             let source_series = extract_shifted_channel_series(prepared, pair[1]);
-                            let null_scores = surrogate_shifts
-                                .iter()
-                                .filter(|&&shift| shift > 0)
-                                .map(|&shift| {
-                                    // The confounds are read from the window as they are; only the source is shifted.
-                                    let shifted_source =
-                                        circular_shift_series(&source_series, shift);
-                                    let surrogate_block = solve_channel_with_surrogate_inputs(
-                                        prepared,
-                                        pair[0],
-                                        confounds,
-                                        &shifted_source,
-                                        &model,
-                                    );
-                                    legacy_rmse_gain_from_rmse(baseline.rmse, surrogate_block.rmse)
-                                })
-                                .collect::<Vec<_>>();
+                            let null_scores = if let Some(fast_rmses) =
+                                normal_equations::solve_ccdsig_surrogates_fast(
+                                    prepared,
+                                    pair[0],
+                                    confounds,
+                                    &source_series,
+                                    surrogate_shifts,
+                                    &model,
+                                )
+                            {
+                                fast_rmses
+                                    .into_iter()
+                                    .map(|rmse| legacy_rmse_gain_from_rmse(baseline.rmse, rmse))
+                                    .collect::<Vec<_>>()
+                            } else {
+                                surrogate_shifts
+                                    .iter()
+                                    .filter(|&&shift| shift > 0)
+                                    .map(|&shift| {
+                                        let shifted_source =
+                                            circular_shift_series(&source_series, shift);
+                                        let surrogate_block = solve_channel_with_surrogate_inputs(
+                                            prepared,
+                                            pair[0],
+                                            confounds,
+                                            &shifted_source,
+                                            &model,
+                                        );
+                                        legacy_rmse_gain_from_rmse(
+                                            baseline.rmse,
+                                            surrogate_block.rmse,
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            };
                             empirical_significance_confidence(observed, &null_scores)
                         } else {
                             f64::NAN
@@ -642,6 +771,7 @@ impl Runner {
             let mvccd = if enabled_mvccd {
                 compute_mvccd_window_scores(
                     prepared,
+                    gram_cache.as_ref(),
                     &ccd_pairs,
                     &ccd_target_conditioning_sets,
                     &model,
@@ -842,7 +972,7 @@ impl Runner {
 
         let mut stability_notes = Vec::new();
         if enabled_ccdstab {
-            if let Some(base_ccd) = ccd_matrix.as_ref() {
+            if let (Some(base_ccd), Some(samples)) = (ccd_matrix.as_ref(), rows_for_stab) {
                 let (stability, failures) = self.compute_ccd_stability_matrix(
                     request,
                     samples,
@@ -860,7 +990,7 @@ impl Runner {
             }
         }
 
-        let ccd_labels = labels_for_pairs(&dataset.channel_labels, &ccd_pairs, " <- ");
+        let ccd_labels = labels_for_pairs(&resolved_labels, &ccd_pairs, " <- ");
         let ccd_result_matrix = if enabled_ccd { ccd_matrix } else { None };
         let mut variant_results = Vec::new();
         if let Some(q_matrix) = st_matrix {
@@ -870,7 +1000,7 @@ impl Runner {
                 q_matrix,
                 coefficient_matrices: st_coefficient_matrices,
                 fit_error_matrix: st_fit_error_matrix,
-                channel_labels: Some(labels_for_channels(&dataset.channel_labels, &st_channels)),
+                channel_labels: Some(labels_for_channels(&resolved_labels, &st_channels)),
                 error_values: Some(native_window_markers.clone()),
             });
         }
@@ -882,7 +1012,7 @@ impl Runner {
                 coefficient_matrices: ct_coefficient_matrices,
                 fit_error_matrix: ct_fit_error_matrix,
                 channel_labels: Some(labels_for_groups(
-                    &dataset.channel_labels,
+                    &resolved_labels,
                     &ct_groups,
                     " & ",
                 )),
@@ -893,7 +1023,7 @@ impl Runner {
             &mut variant_results,
             "CD",
             cd_matrix,
-            &labels_for_pairs(&dataset.channel_labels, &cd_pairs, " <- "),
+            &labels_for_pairs(&resolved_labels, &cd_pairs, " <- "),
             &native_window_markers,
         );
         for (variant_id, q_matrix) in [
@@ -917,14 +1047,14 @@ impl Runner {
             &mut variant_results,
             "DE",
             de_matrix,
-            &labels_for_groups(&dataset.channel_labels, &de_groups, " & "),
+            &labels_for_groups(&resolved_labels, &de_groups, " & "),
             &native_window_markers,
         );
         push_variant_result(
             &mut variant_results,
             "SY",
             sy_matrix,
-            &labels_for_sy(&dataset.channel_labels, &sy_pairs, variant_mode.sy_mode),
+            &labels_for_sy(&resolved_labels, &sy_pairs, variant_mode.sy_mode),
             &native_window_markers,
         );
 
@@ -967,7 +1097,7 @@ impl Runner {
             #[cfg(target_arch = "wasm32")]
             id: String::new(),
             file_path: request.file_path.clone(),
-            channels: dataset.channel_labels.clone(),
+            channels: resolved_labels,
             q_matrix: primary_q,
             variant_results: Some(variant_results),
             raw_output: None,
@@ -1233,12 +1363,18 @@ fn compute_ccd_pair_conditioning_sets(
             let Some(windows) = prepared_windows else {
                 return all_selected_conditioning_sets(ccd_pairs, candidate_channels);
             };
-            // Pairs in parallel: each runs its own selection, cap x candidates x windows regressions.
+            // Precompute per-window cross-channel Gram caches ONCE across all pairs/trials.
+            let caches: Vec<normal_equations::WindowChannelGramCache> = windows
+                .par_iter()
+                .map(|w| normal_equations::WindowChannelGramCache::compute(w, model))
+                .collect();
+            // Pairs in parallel: each runs its own selection using the precomputed Gram caches.
             ccd_pairs
                 .par_iter()
                 .map(|pair| {
                     auto_select_conditioning_channels_for_pair(
                         windows,
+                        &caches,
                         pair[0],
                         pair[1],
                         candidate_channels,
@@ -1278,6 +1414,7 @@ struct AutoSelectionOptions {
 
 fn auto_select_conditioning_channels_for_pair(
     prepared_windows: &[PreparedWindow],
+    caches: &[normal_equations::WindowChannelGramCache],
     target: usize,
     source: usize,
     candidate_channels: &[usize],
@@ -1297,6 +1434,7 @@ fn auto_select_conditioning_channels_for_pair(
     if matches!(options.strategy, CcdConditioningStrategy::AutoGroupOmp) {
         return omp_select_conditioning_subset(
             prepared_windows,
+            caches,
             target,
             &usable_candidates,
             model,
@@ -1306,6 +1444,7 @@ fn auto_select_conditioning_channels_for_pair(
 
     let target_scores = aggregate_parent_support_scores(
         prepared_windows,
+        caches,
         target,
         &usable_candidates,
         model,
@@ -1316,6 +1455,7 @@ fn auto_select_conditioning_channels_for_pair(
         CcdConditioningStrategy::AutoSharedParents => {
             let source_scores = aggregate_parent_support_scores(
                 prepared_windows,
+                caches,
                 source,
                 &usable_candidates,
                 model,
@@ -1346,6 +1486,7 @@ fn auto_select_conditioning_channels_for_pair(
 
     greedy_select_conditioning_subset(
         prepared_windows,
+        caches,
         target,
         &ranked,
         model,
@@ -1364,6 +1505,7 @@ fn channel_is_usable(prepared_windows: &[PreparedWindow], channel: usize) -> boo
 
 fn aggregate_parent_support_scores(
     prepared_windows: &[PreparedWindow],
+    caches: &[normal_equations::WindowChannelGramCache],
     target: usize,
     candidate_channels: &[usize],
     model: &ModelSpec,
@@ -1371,9 +1513,10 @@ fn aggregate_parent_support_scores(
 ) -> std::collections::BTreeMap<usize, f64> {
     let mut sums = std::collections::BTreeMap::<usize, f64>::new();
     let mut counts = std::collections::BTreeMap::<usize, usize>::new();
-    for prepared in prepared_windows {
-        for (channel, improvement) in greedy_sparse_unique_improvements(
+    for (prepared, cache) in prepared_windows.iter().zip(caches.iter()) {
+        for (channel, improvement) in greedy_sparse_unique_improvements_cached(
             prepared,
+            Some(cache),
             target,
             candidate_channels,
             &[],
@@ -1417,6 +1560,7 @@ fn rank_channels_by_scores(scores: &std::collections::BTreeMap<usize, f64>) -> V
 
 fn greedy_select_conditioning_subset(
     prepared_windows: &[PreparedWindow],
+    caches: &[normal_equations::WindowChannelGramCache],
     target: usize,
     ranked_candidates: &[usize],
     model: &ModelSpec,
@@ -1424,12 +1568,12 @@ fn greedy_select_conditioning_subset(
 ) -> Vec<usize> {
     let mut selected = Vec::new();
     let mut current_score =
-        average_conditioned_baseline_score(prepared_windows, target, &selected, model);
+        average_conditioned_baseline_score(prepared_windows, Some(caches), target, &selected, model);
     for &candidate in ranked_candidates.iter().take(auto_cap) {
         let mut trial = selected.clone();
         trial.push(candidate);
         let trial_score =
-            average_conditioned_baseline_score(prepared_windows, target, &trial, model);
+            average_conditioned_baseline_score(prepared_windows, Some(caches), target, &trial, model);
         if trial_score + 1e-9 < current_score {
             selected = trial;
             current_score = trial_score;
@@ -1440,6 +1584,7 @@ fn greedy_select_conditioning_subset(
 
 fn omp_select_conditioning_subset(
     prepared_windows: &[PreparedWindow],
+    caches: &[normal_equations::WindowChannelGramCache],
     target: usize,
     candidate_channels: &[usize],
     model: &ModelSpec,
@@ -1448,15 +1593,20 @@ fn omp_select_conditioning_subset(
     let mut selected = Vec::<usize>::new();
     let mut remaining = candidate_channels.to_vec();
     let mut current_score =
-        average_conditioned_baseline_score(prepared_windows, target, &selected, model);
+        average_conditioned_baseline_score(prepared_windows, Some(caches), target, &selected, model);
 
     for _ in 0..auto_cap.min(remaining.len()) {
         let mut best_candidate = None::<(usize, f64, f64)>;
         for &candidate in &remaining {
             let mut trial = selected.clone();
             trial.push(candidate);
-            let (trial_score, trial_rmse) =
-                average_conditioned_baseline_metrics(prepared_windows, target, &trial, model);
+            let (trial_score, trial_rmse) = average_conditioned_baseline_metrics(
+                prepared_windows,
+                Some(caches),
+                target,
+                &trial,
+                model,
+            );
             let required_gain = 1e-4 * current_score.abs().max(1.0);
             if current_score - trial_score <= required_gain {
                 continue;
@@ -1490,21 +1640,23 @@ fn omp_select_conditioning_subset(
 
 fn average_conditioned_baseline_score(
     prepared_windows: &[PreparedWindow],
+    caches: Option<&[normal_equations::WindowChannelGramCache]>,
     target: usize,
     confounds: &[usize],
     model: &ModelSpec,
 ) -> f64 {
-    average_conditioned_baseline_metrics(prepared_windows, target, confounds, model).0
+    average_conditioned_baseline_metrics(prepared_windows, caches, target, confounds, model).0
 }
 
 fn average_conditioned_baseline_metrics(
     prepared_windows: &[PreparedWindow],
+    caches: Option<&[normal_equations::WindowChannelGramCache]>,
     target: usize,
     confounds: &[usize],
     model: &ModelSpec,
 ) -> (f64, f64) {
     let (window_scores, window_rmses) =
-        conditioned_baseline_window_metrics(prepared_windows, target, confounds, model);
+        conditioned_baseline_window_metrics_cached(prepared_windows, caches, target, confounds, model);
     (
         finite_mean(&window_scores).unwrap_or(f64::INFINITY),
         finite_mean(&window_rmses).unwrap_or(f64::INFINITY),
@@ -1517,11 +1669,25 @@ fn conditioned_baseline_window_metrics(
     confounds: &[usize],
     model: &ModelSpec,
 ) -> (Vec<f64>, Vec<f64>) {
+    conditioned_baseline_window_metrics_cached(prepared_windows, None, target, confounds, model)
+}
+
+fn conditioned_baseline_window_metrics_cached(
+    prepared_windows: &[PreparedWindow],
+    caches: Option<&[normal_equations::WindowChannelGramCache]>,
+    target: usize,
+    confounds: &[usize],
+    model: &ModelSpec,
+) -> (Vec<f64>, Vec<f64>) {
     let parameter_count = model.primary_terms.len() + confounds.len() * model.primary_terms.len();
     prepared_windows
         .par_iter()
-        .map(|prepared| {
-            let rmse = solve_channel_with_inputs(prepared, target, confounds, model).rmse;
+        .enumerate()
+        .map(|(w_idx, prepared)| {
+            let rmse = caches
+                .and_then(|c| c[w_idx].solve_subset(target, confounds))
+                .unwrap_or_else(|| solve_channel_with_inputs(prepared, target, confounds, model))
+                .rmse;
             (
                 bic_like_score(rmse, model.window_length, parameter_count),
                 rmse,
@@ -1580,6 +1746,7 @@ fn default_surrogate_shifts(series_len: usize) -> Vec<usize> {
 
 fn compute_mvccd_window_scores(
     prepared: &PreparedWindow,
+    gram_cache: Option<&normal_equations::WindowChannelGramCache>,
     ccd_pairs: &[[usize; 2]],
     target_conditioning_sets: &std::collections::BTreeMap<usize, Vec<usize>>,
     model: &ModelSpec,
@@ -1606,8 +1773,9 @@ fn compute_mvccd_window_scores(
             .flat_map(|channels| channels.iter().copied())
             .filter(|channel| *channel != target && !candidate_sources.contains(channel))
             .collect::<Vec<_>>();
-        let improvements = greedy_sparse_unique_improvements(
+        let improvements = greedy_sparse_unique_improvements_cached(
             prepared,
+            gram_cache,
             target,
             &candidate_sources,
             &fixed_inputs,

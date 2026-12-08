@@ -1,7 +1,7 @@
 // The printed scale in a band under the traces: a 10 mm amplitude bar and a time bar drawn at their physical
 // size, the sensitivity, the timebase, the view interval and the display filter (Filters.tsx). Updated from the frame loop, outside React.
 import { type ReactNode, type Ref, useImperativeHandle, useRef } from "react";
-import { CSS_PX_PER_MM, timebaseOf, type View, voltage } from "../../store/store";
+import { CSS_PX_PER_MM, setLiveLens, timebaseOf, useStore, type View, voltage } from "../../store/store";
 import { ChannelsMenu } from "./ChannelsMenu";
 import { Filters } from "./Filters";
 import { Reference } from "./Reference";
@@ -80,7 +80,30 @@ export function Readouts({ ref }: { ref: Ref<ReadoutsHandle> }) {
         <ChannelsMenu />
         <Reference />
         <Filters />
+        <LiveLensToggle />
       </dl>
+    </div>
+  );
+}
+
+function LiveLensToggle() {
+  const on = useStore((s) => s.liveLens);
+  return (
+    <div className={styles.filterReadout}>
+      <dt>Live DDA</dt>
+      <dd>
+        <button
+          type="button"
+          className={styles.filterButton}
+          data-on={on}
+          aria-pressed={on}
+          aria-label={`Live DDA: ${on ? "On" : "Off"}`}
+          title="Toggle live viewport DDA preview below the waveform"
+          onClick={() => setLiveLens(!on)}
+        >
+          {on ? "On" : "Off"}
+        </button>
+      </dd>
     </div>
   );
 }
