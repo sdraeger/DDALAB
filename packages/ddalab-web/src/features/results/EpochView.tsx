@@ -2,7 +2,7 @@
 // displaying mean ± IQR (25th-75th percentile) across trials for pinned or top-variance rows.
 import { useEffect, useMemo, useState } from "react";
 import { engine } from "../../app/recordings";
-import type { ResultTile } from "../../render/resultPyramid";
+import { overviewLevel, type ResultTile, TILE_CELLS } from "../../render/resultPyramid";
 import styles from "./Results.module.css";
 import { computeEpochAverage } from "./viewsMath";
 
@@ -32,7 +32,12 @@ export default function EpochView(props: {
 
   const [selectedLabel, setSelectedLabel] = useState<string>(() => grouped[0]?.[0] ?? "");
   const [halfSpanS, setHalfSpanS] = useState(5);
-  const [tile, setTile] = useState<ResultTile | null>(null);
+  const [samples, setSamples] = useState<{
+    centers: number[];
+    values: Float32Array;
+    rows: number;
+    windows: number;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -41,22 +46,77 @@ export default function EpochView(props: {
     }
   }, [grouped, selectedLabel]);
 
+  const selectedOnsets = useMemo(
+    () => grouped.find(([label]) => label === selectedLabel)?.[1] ?? [],
+    [grouped, selectedLabel],
+  );
+
   useEffect(() => {
     let cancelled = false;
     setError(null);
-    engine
-      .resultArray(resultId, variantId, array)
-      .then((arr) => engine.resultTile(resultId, variantId, array, Math.max(0, arr.levels - 1), 0))
-      .then((loaded) => {
-        if (!cancelled) setTile(loaded);
-      })
-      .catch((err: Error) => {
-        if (!cancelled) setError(err.message);
-      });
+    if (centers.length === 0) return;
+
+    const load = async () => {
+      const arr = await engine.resultArray(resultId, variantId, array);
+      // Prefer exact level-0 tiles covering the selected event windows when <= 12 tiles; otherwise use overviewLevel.
+      const neededTiles = new Set<number>();
+      if (selectedOnsets.length > 0 && centers.length > 1) {
+        const c0 = centers[0];
+        const step = (centers[centers.length - 1] - c0) / (centers.length - 1);
+        if (step > 0) {
+          for (const onset of selectedOnsets) {
+            const w0 = Math.max(0, Math.floor((onset - halfSpanS - c0) / step));
+            const w1 = Math.min(arr.windows - 1, Math.ceil((onset + halfSpanS - c0) / step));
+            if (w1 < 0 || w0 >= arr.windows) continue;
+            for (let t = Math.floor(w0 / TILE_CELLS); t <= Math.floor(w1 / TILE_CELLS); t++) {
+              neededTiles.add(t);
+            }
+          }
+        }
+      }
+      if (neededTiles.size > 0 && neededTiles.size <= 12) {
+        const sorted = [...neededTiles].sort((a, b) => a - b);
+        const tiles = await Promise.all(
+          sorted.map((idx) => engine.resultTile(resultId, variantId, array, 0, idx)),
+        );
+        if (cancelled) return;
+        let totalW = 0;
+        for (const t of tiles) totalW += t.windows;
+        const rows = tiles[0]?.rows ?? arr.rows;
+        const mergedCenters: number[] = [];
+        const mergedValues = new Float32Array(totalW * rows);
+        let cursor = 0;
+        for (let i = 0; i < tiles.length; i++) {
+          const t = tiles[i];
+          const baseW = sorted[i] * TILE_CELLS;
+          for (let w = 0; w < t.windows; w++) {
+            mergedCenters.push(centers[Math.min(centers.length - 1, baseW + w)]);
+          }
+          mergedValues.set(t.values.subarray(0, t.windows * rows), cursor * rows);
+          cursor += t.windows;
+        }
+        setSamples({ centers: mergedCenters, values: mergedValues, rows, windows: totalW });
+        return;
+      }
+      const lvl = overviewLevel(arr.windows, arr.levels);
+      const tile = await engine.resultTile(resultId, variantId, array, lvl, 0);
+      if (cancelled) return;
+      const cFirst = centers[0] ?? 0;
+      const cLast = centers[centers.length - 1] ?? cFirst + 1;
+      const tileCenters = Array.from(
+        { length: tile.windows },
+        (_, w) => cFirst + (tile.windows > 1 ? (w / (tile.windows - 1)) * (cLast - cFirst) : 0),
+      );
+      setSamples({ centers: tileCenters, values: tile.values, rows: tile.rows, windows: tile.windows });
+    };
+
+    load().catch((err: Error) => {
+      if (!cancelled) setError(err.message);
+    });
     return () => {
       cancelled = true;
     };
-  }, [resultId, variantId, array]);
+  }, [resultId, variantId, array, centers, selectedOnsets, halfSpanS]);
 
   const activeRows = useMemo(() => {
     if (pinnedRows.length > 0) return pinnedRows.slice(0, 4);
@@ -65,28 +125,20 @@ export default function EpochView(props: {
   }, [pinnedRows, rowLabels.length]);
 
   const series = useMemo(() => {
-    if (!tile || tile.windows === 0 || !selectedLabel) return [];
-    const onsets = grouped.find(([label]) => label === selectedLabel)?.[1] ?? [];
-    if (onsets.length === 0) return [];
-    const cFirst = centers[0] ?? 0;
-    const cLast = centers[centers.length - 1] ?? cFirst + 1;
-    const tileCenters = Array.from(
-      { length: tile.windows },
-      (_, w) => cFirst + (tile.windows > 1 ? (w / (tile.windows - 1)) * (cLast - cFirst) : 0),
-    );
+    if (!samples || samples.windows === 0 || selectedOnsets.length === 0) return [];
     return activeRows
-      .filter((r) => r >= 0 && r < tile.rows)
+      .filter((r) => r >= 0 && r < samples.rows)
       .map((r, i) => {
-        const rowValues = new Float64Array(tile.windows);
-        for (let w = 0; w < tile.windows; w++) rowValues[w] = tile.values[w * tile.rows + r];
+        const rowValues = new Float64Array(samples.windows);
+        for (let w = 0; w < samples.windows; w++) rowValues[w] = samples.values[w * samples.rows + r];
         return {
           row: r,
           label: rowLabels[r] ?? `Row ${r + 1}`,
           color: PALETTE[i % PALETTE.length],
-          curve: computeEpochAverage(tileCenters, rowValues, onsets, halfSpanS, halfSpanS, 48),
+          curve: computeEpochAverage(samples.centers, rowValues, selectedOnsets, halfSpanS, halfSpanS, 40),
         };
       });
-  }, [tile, selectedLabel, grouped, centers, activeRows, rowLabels, halfSpanS]);
+  }, [samples, selectedOnsets, activeRows, rowLabels, halfSpanS]);
 
   if (error) {
     return (

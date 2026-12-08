@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { engine } from "../../app/recordings";
 import { colorIndex, LUTS, type MapName } from "../../render/colormaps";
-import type { ResultTile } from "../../render/resultPyramid";
+import { overviewLevel, type ResultTile, TILE_CELLS } from "../../render/resultPyramid";
 import { setShownResult, useStore } from "../../store/store";
 import styles from "./Results.module.css";
 import { parseCouplingGraph } from "./viewsMath";
@@ -23,14 +23,28 @@ export default function CouplingView(props: {
   const [mode, setMode] = useState<"cursor" | "mean">("cursor");
   const [thresholdFrac, setThresholdFrac] = useState(0.35);
   const [tile, setTile] = useState<ResultTile | null>(null);
+  const [cursorTile, setCursorTile] = useState<{ tile: ResultTile; w0: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const targetS = cursorS !== null && cursorS >= t0 && cursorS <= t1 ? cursorS : (t0 + t1) / 2;
+  const cursorWindow = useMemo(() => {
+    if (centers.length === 0) return 0;
+    const cFirst = centers[0] ?? 0;
+    const cLast = centers[centers.length - 1] ?? cFirst + 1;
+    const span = Math.max(1e-9, cLast - cFirst);
+    return Math.min(
+      centers.length - 1,
+      Math.max(0, Math.round(((targetS - cFirst) / span) * (centers.length - 1))),
+    );
+  }, [centers, targetS]);
+  const cursorTileIdx = Math.floor(cursorWindow / TILE_CELLS);
 
   useEffect(() => {
     let cancelled = false;
     setError(null);
     engine
       .resultArray(resultId, variantId, array)
-      .then((arr) => engine.resultTile(resultId, variantId, array, Math.max(0, arr.levels - 1), 0))
+      .then((arr) => engine.resultTile(resultId, variantId, array, overviewLevel(arr.windows, arr.levels), 0))
       .then((loaded) => {
         if (!cancelled) setTile(loaded);
       })
@@ -42,18 +56,41 @@ export default function CouplingView(props: {
     };
   }, [resultId, variantId, array]);
 
+  useEffect(() => {
+    if (mode !== "cursor") return;
+    let cancelled = false;
+    engine
+      .resultTile(resultId, variantId, array, 0, cursorTileIdx)
+      .then((loaded) => {
+        if (!cancelled) setCursorTile({ tile: loaded, w0: cursorTileIdx * TILE_CELLS });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, resultId, variantId, array, cursorTileIdx]);
+
   const { slice, sliceLabel } = useMemo(() => {
     const rows = rowLabels.length;
     const out = new Float64Array(rows).fill(Number.NaN);
-    if (!tile || tile.windows === 0 || centers.length === 0) {
-      return { slice: out, sliceLabel: "Loading…" };
-    }
+    if (centers.length === 0) return { slice: out, sliceLabel: "Loading…" };
     const cFirst = centers[0] ?? 0;
     const cLast = centers[centers.length - 1] ?? cFirst + 1;
     const span = Math.max(1e-9, cLast - cFirst);
 
     if (mode === "cursor") {
-      const targetS = cursorS !== null && cursorS >= t0 && cursorS <= t1 ? cursorS : (t0 + t1) / 2;
+      if (
+        cursorTile &&
+        cursorWindow >= cursorTile.w0 &&
+        cursorWindow < cursorTile.w0 + cursorTile.tile.windows
+      ) {
+        const localW = cursorWindow - cursorTile.w0;
+        for (let r = 0; r < Math.min(rows, cursorTile.tile.rows); r++) {
+          out[r] = cursorTile.tile.values[localW * cursorTile.tile.rows + r];
+        }
+        return { slice: out, sliceLabel: `t = ${(centers[cursorWindow] ?? targetS).toFixed(2)} s` };
+      }
+      if (!tile || tile.windows === 0) return { slice: out, sliceLabel: "Loading…" };
       const w = Math.min(
         tile.windows - 1,
         Math.max(0, Math.round(((targetS - cFirst) / span) * (tile.windows - 1))),
@@ -64,6 +101,7 @@ export default function CouplingView(props: {
       return { slice: out, sliceLabel: `t = ${targetS.toFixed(2)} s` };
     }
 
+    if (!tile || tile.windows === 0) return { slice: out, sliceLabel: "Loading…" };
     const w0 = Math.min(
       tile.windows - 1,
       Math.max(0, Math.floor(((t0 - cFirst) / span) * (tile.windows - 1))),
@@ -85,7 +123,7 @@ export default function CouplingView(props: {
       out[r] = n > 0 ? sum / n : Number.NaN;
     }
     return { slice: out, sliceLabel: `Mean ${t0.toFixed(1)}–${t1.toFixed(1)} s` };
-  }, [tile, rowLabels.length, centers, cursorS, t0, t1, mode]);
+  }, [tile, cursorTile, cursorWindow, targetS, rowLabels.length, centers, t0, t1, mode]);
 
   const graph = useMemo(() => parseCouplingGraph(rowLabels, slice), [rowLabels, slice]);
   const lut = LUTS[map];

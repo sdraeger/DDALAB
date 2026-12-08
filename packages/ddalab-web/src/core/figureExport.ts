@@ -9,7 +9,7 @@ import {
   transformTile,
 } from "../features/results/resultTransform";
 import { colorIndex, LUTS, type MapName, mapOf } from "../render/colormaps";
-import type { ResultTile } from "../render/resultPyramid";
+import { overviewLevel, type ResultTile } from "../render/resultPyramid";
 import { useStore } from "../store/store";
 import type { AnalysisRecord } from "./history";
 import type { ResultDocument } from "./types";
@@ -294,7 +294,7 @@ async function gatherFigureData(record: AnalysisRecord, variantId?: string): Pro
   if (!variant) throw new Error("Result has no variants to plot");
   const arrayKind: "q" | "fit_error" = state.shownResult?.array === "fit_error" ? "fit_error" : "q";
   const arr = await engine.resultArray(record.id, variant.id, arrayKind);
-  const topLevel = Math.max(0, arr.levels - 1);
+  const topLevel = overviewLevel(arr.windows, arr.levels);
   const rawTile: ResultTile = await engine.resultTile(record.id, variant.id, arrayKind, topLevel, 0);
 
   const opts: HeatmapOptions = state.heatmapOptions;

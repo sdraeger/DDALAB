@@ -24,6 +24,13 @@ export function resultLevels(windows: number): number {
   return levels;
 }
 
+/** Lowest pyramid level whose entire recording fits in a single tile (`<= TILE_CELLS` cells). */
+export function overviewLevel(windows: number, levels: number): number {
+  let level = 0;
+  while (level < levels - 1 && Math.ceil(windows / FANOUT ** level) > TILE_CELLS) level++;
+  return level;
+}
+
 /** Cells of `factor` windows; a cell is NaN only when every window in it is. */
 function fold(values: Float64Array, rows: number, factor: number): Float64Array {
   const windows = values.length / rows;
