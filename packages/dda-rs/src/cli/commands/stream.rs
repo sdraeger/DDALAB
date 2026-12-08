@@ -69,10 +69,7 @@ fn request(args: &StreamArgs, channels: usize, rows: usize) -> Result<DDARequest
             start: 0.0,
             end: rows.saturating_sub(1) as f64,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants: normalize_variants(&args.variants)?,
             select_mask: None,

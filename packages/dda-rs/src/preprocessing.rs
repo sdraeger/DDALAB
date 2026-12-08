@@ -89,7 +89,7 @@ impl FilterSpec {
         Self {
             highpass: options.highpass,
             lowpass: options.lowpass,
-            notch: None,
+            notch: options.notch,
         }
     }
 
@@ -136,6 +136,13 @@ pub fn validate_preprocessing(
         if hp >= lp {
             return Err(DDAError::InvalidParameter(format!(
                 "highpass ({hp} Hz) must be below lowpass ({lp} Hz)"
+            )));
+        }
+    }
+    if let Some(notch) = spec.notch {
+        if !(notch.is_finite() && notch > 0.0 && notch < nyquist) {
+            return Err(DDAError::InvalidParameter(format!(
+                "notch {notch} Hz must be in (0, {nyquist}) Hz"
             )));
         }
     }

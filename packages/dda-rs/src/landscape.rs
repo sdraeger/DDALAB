@@ -138,10 +138,7 @@ pub fn compute_columns_delay_landscape(
                 start: 0.0,
                 end: rows.saturating_sub(1) as f64,
             },
-            preprocessing_options: PreprocessingOptions {
-                highpass: None,
-                lowpass: None,
-            },
+            preprocessing_options: PreprocessingOptions::default(),
             algorithm_selection: AlgorithmSelection {
                 enabled_variants: vec!["ST".to_string()],
                 select_mask: None,

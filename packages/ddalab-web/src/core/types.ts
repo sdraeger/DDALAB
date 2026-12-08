@@ -145,7 +145,7 @@ export interface DDARequest {
   /** Indices into the display channels. */
   channels?: number[] | null;
   time_range: { start: number; end: number };
-  preprocessing_options: { highpass: number | null; lowpass: number | null };
+  preprocessing_options: { highpass: number | null; lowpass: number | null; notch?: number | null };
   algorithm_selection: {
     enabled_variants: string[];
     /** "ST CT CD RESERVED DE SY" as six 0/1 digits separated by spaces. */

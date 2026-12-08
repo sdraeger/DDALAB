@@ -151,3 +151,18 @@ test("python_snippet_reproduces_request_and_reference", () => {
   expect(code).toContain("    end=5,");
   expect(code).toContain('    reference="average",');
 });
+
+test("cli_and_python_emit_preprocessing_flags_when_set", () => {
+  const filtered: DDARequest = {
+    ...request,
+    preprocessing_options: { highpass: 1, lowpass: 40, notch: 60 },
+  };
+  const cmd = cliCommand(filtered, "r.edf");
+  expect(cmd).toContain("--highpass 1");
+  expect(cmd).toContain("--lowpass 40");
+  expect(cmd).toContain("--notch 60");
+  const py = pythonSnippet(filtered, "r.edf");
+  expect(py).toContain("    highpass=1,");
+  expect(py).toContain("    lowpass=40,");
+  expect(py).toContain("    notch=60,");
+});

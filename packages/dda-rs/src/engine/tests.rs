@@ -111,10 +111,7 @@ fn ccd_auto_request(file_path: String, strategy: CcdConditioningStrategy) -> DDA
             start: 0.0,
             end: 1599.0,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants: vec!["CCD".to_string()],
             select_mask: None,
@@ -148,10 +145,7 @@ fn de_uses_explicit_pair_groups() {
             start: 0.0,
             end: 100.0,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants: vec!["DE".to_string()],
             select_mask: None,
@@ -192,10 +186,7 @@ fn ct_exposes_all_coefficients_and_fit_errors() {
             start: 0.0,
             end: 239.0,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants: vec!["CT".to_string()],
             select_mask: None,
@@ -261,10 +252,7 @@ fn ccd_auto_request_with_channels(
             start: 0.0,
             end: 1599.0,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants: vec!["CCD".to_string()],
             select_mask: None,
@@ -311,10 +299,7 @@ fn ccd_group_omp_request_with_channels(file_path: String, channels: Vec<usize>) 
             start: 0.0,
             end: 1799.0,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants: vec!["CCD".to_string()],
             select_mask: None,
@@ -392,10 +377,7 @@ fn cuda_matches_cpu_for_supported_dda_flavors_when_available() {
             start: 0.0,
             end: 1799.0,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants: vec![
                 "ST".to_string(),
@@ -763,10 +745,7 @@ fn an_out_of_range_channel_is_an_error() {
             start: 0.0,
             end: 239.0,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants: vec!["ST".to_string()],
             select_mask: None,
@@ -819,10 +798,7 @@ fn request_with(variants: &[&str], configs: &[(&str, Vec<usize>)]) -> DDARequest
             start: 0.0,
             end: 99.0,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants: variants.iter().map(|v| v.to_string()).collect(),
             select_mask: None,

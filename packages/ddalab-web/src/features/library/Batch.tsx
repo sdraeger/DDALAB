@@ -83,6 +83,7 @@ function BatchPanel(props: {
   const open = useStore((s) => s.activeRecordingId !== null);
   const busy = useStore((s) => s.run?.status === "running");
   const [rule, setRule] = useState<"signal" | "labels">("signal");
+  const [excludeNoisy, setExcludeNoisy] = useState(false);
   const [whole, setWhole] = useState(true);
   const [range, setRange] = useState({ start: "0", end: "10" });
 
@@ -114,6 +115,7 @@ function BatchPanel(props: {
         remote: props.remote,
         channels: rule === "signal" ? { kind: "signal" } : { kind: "labels", labels },
         interval: whole ? { kind: "whole" } : { kind: "range", startS, endS },
+        ...(excludeNoisy && { excludeNoisy: true }),
       },
       recordings,
     );
@@ -180,6 +182,17 @@ function BatchPanel(props: {
             <span className={styles.note}>
               {labels.length > 0 ? labels.join(", ") : "No channels are selected"}
             </span>
+          </span>
+        </label>
+        <label className={styles.choice}>
+          <input
+            type="checkbox"
+            checked={excludeNoisy}
+            onChange={(event) => setExcludeNoisy(event.target.checked)}
+          />
+          <span>
+            Exclude noisy channels
+            <span className={styles.note}>Drop channels exceeding 10% power-line noise before DDA</span>
           </span>
         </label>
       </fieldset>

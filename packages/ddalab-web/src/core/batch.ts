@@ -49,6 +49,8 @@ export interface BatchRecord {
   form: DdaForm;
   channels: ChannelRule;
   interval: IntervalRule;
+  /** When true, runs declarative quality rules per recording and excludes flagged line-noise channels. */
+  excludeNoisy?: boolean;
   /** Every recording of the batch, in the order it runs them. */
   paths: string[];
   /** The recordings done, in the order they ran. */

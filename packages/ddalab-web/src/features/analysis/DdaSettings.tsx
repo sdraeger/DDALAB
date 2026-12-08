@@ -12,7 +12,16 @@ import controls from "../../styles/controls.module.css";
 import styles from "./Analysis.module.css";
 import { useRunRequest } from "./RunBar";
 
-type TextField = "windowLength" | "windowStep" | "delays" | "modelTerms" | "dm" | "order" | "nrTau";
+type TextField =
+  | "windowLength"
+  | "windowStep"
+  | "delays"
+  | "modelTerms"
+  | "dm"
+  | "order"
+  | "nrTau"
+  | "highpass"
+  | "lowpass";
 type UnitMode = "samples" | "time";
 
 const formatSeconds = (samples: number, rate: number) =>
@@ -74,7 +83,7 @@ export function DdaSettings({ recordingId }: { recordingId: string }) {
   };
 
   const field = (name: TextField, label: string, unit?: string) => (
-    <Field name={name} label={label} unit={unit} value={form[name]} error={errors[name]} />
+    <Field name={name} label={label} unit={unit} value={form[name] ?? ""} error={errors[name]} />
   );
   const [windowLength, windowStep] = [Number(form.windowLength), Number(form.windowStep)];
   const activeDelays = form.expert
@@ -280,6 +289,31 @@ export function DdaSettings({ recordingId }: { recordingId: string }) {
           </p>
         )}
       </fieldset>
+      <fieldset className={styles.group}>
+        <legend>Preprocessing</legend>
+        {field("highpass", "Highpass", "Hz")}
+        {field("lowpass", "Lowpass", "Hz")}
+        <SelectField
+          label="Notch"
+          value={form.notch ?? ""}
+          items={[
+            { value: "", label: "Off" },
+            { value: "60", label: "60 Hz (US)" },
+            { value: "50", label: "50 Hz (EU)" },
+          ]}
+          onChange={(v) => setDdaForm({ notch: v as "" | "50" | "60" })}
+        />
+        {errors.notch && (
+          <p className={styles.fieldError} data-appear>
+            {errors.notch}
+          </p>
+        )}
+        {(form.highpass || form.lowpass || form.notch) && (
+          <p className={styles.note} data-appear>
+            Zero-phase 4th-order Butterworth filtfilt applied per channel before DDA.
+          </p>
+        )}
+      </fieldset>
       <Gpu />
     </section>
   );
@@ -316,7 +350,13 @@ function Field(props: { name: TextField; label: string; unit?: string; value: st
       <span className={styles.unitInput}>
         <input
           id={id}
-          inputMode={props.name === "delays" || props.name === "modelTerms" ? "text" : "numeric"}
+          inputMode={
+            props.name === "delays" || props.name === "modelTerms"
+              ? "text"
+              : props.name === "highpass" || props.name === "lowpass"
+                ? "decimal"
+                : "numeric"
+          }
           value={props.value}
           aria-invalid={props.error ? true : undefined}
           aria-describedby={props.error ? `${id}-error` : undefined}

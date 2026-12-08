@@ -120,3 +120,13 @@ test("presets_scale_window_duration_to_sampling_rate", async () => {
   expect(form.expert).toBe(true);
   expect(form.modelTerms).toBe("1 2 6");
 });
+
+test("preprocessing_filters_validate_cutoffs_and_attach_sampling_rate", () => {
+  const { request, errors } = validateRequest(draft({ highpass: "1", lowpass: "40", notch: "60" }), info);
+  expect(errors).toEqual({});
+  expect(request?.preprocessing_options).toEqual({ highpass: 1, lowpass: 40, notch: 60 });
+  expect(request?.sampling_rate).toBe(500);
+
+  expect(validateRequest(draft({ highpass: "40", lowpass: "10" }), info).errors.lowpass).toContain("above");
+  expect(validateRequest(draft({ lowpass: "250" }), info).errors.lowpass).toContain("Nyquist");
+});

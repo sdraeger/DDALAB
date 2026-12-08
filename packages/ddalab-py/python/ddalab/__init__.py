@@ -247,6 +247,9 @@ def run(
     device: Optional[str] = None,
     reference: Optional[str] = None,
     electrodes: Optional[PathLike] = None,
+    highpass: Optional[float] = None,
+    lowpass: Optional[float] = None,
+    notch: Optional[float] = None,
 ) -> Result:
     """Runs DDA on `source` as `ddalab run` does; a parameter left None takes the command's default.
 
@@ -306,6 +309,9 @@ def run(
     flag("wl-s", wl_s)
     flag("ws", ws)
     flag("ws-s", ws_s)
+    flag("highpass", highpass)
+    flag("lowpass", lowpass)
+    flag("notch", notch)
     flag("delays", list(delays) if delays is not None else None)
     flag("delays-ms", list(delays_ms) if delays_ms is not None else None)
     flag("model", list(model) if model is not None else None)

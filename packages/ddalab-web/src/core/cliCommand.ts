@@ -46,6 +46,9 @@ export function cliCommand(request: DDARequest, fileName: string, reference?: Re
     ...flag("--dm", [model?.dm]),
     ...flag("--order", [model?.order]),
     ...flag("--nr-tau", [model?.nr_tau]),
+    ...flag("--highpass", [request.preprocessing_options.highpass]),
+    ...flag("--lowpass", [request.preprocessing_options.lowpass]),
+    ...flag("--notch", [request.preprocessing_options.notch]),
     ...flag("--sr", [request.sampling_rate]),
     ...flag("--start-sample", [request.time_range.start]),
     ...flag("--end-sample", [request.time_range.end]),
@@ -93,6 +96,15 @@ export function pythonSnippet(
   }
   if (request.cd_channel_pairs && request.cd_channel_pairs.length > 0) {
     add("cd_pairs", `[${request.cd_channel_pairs.map(([a, b]) => `(${a}, ${b})`).join(", ")}]`);
+  }
+  if (request.preprocessing_options.highpass !== null) {
+    add("highpass", String(request.preprocessing_options.highpass));
+  }
+  if (request.preprocessing_options.lowpass !== null) {
+    add("lowpass", String(request.preprocessing_options.lowpass));
+  }
+  if (request.preprocessing_options.notch) {
+    add("notch", String(request.preprocessing_options.notch));
   }
   if (request.sampling_rate) {
     add("sfreq", String(request.sampling_rate));

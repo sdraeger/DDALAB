@@ -89,10 +89,7 @@ fn request_for_cd_and_ccd(
             start: 0.0,
             end: (samples_len.saturating_sub(1)) as f64,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants: vec!["CD".to_string(), "CCD".to_string()],
             select_mask: Some("0 0 1 0 0 0".to_string()),
@@ -265,10 +262,7 @@ fn request_for_advanced_ccd(samples_len: usize) -> DDARequest {
             start: 0.0,
             end: (samples_len.saturating_sub(1)) as f64,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants: vec![
                 "CCD".to_string(),

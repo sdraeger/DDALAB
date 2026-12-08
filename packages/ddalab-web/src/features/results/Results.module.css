@@ -7,6 +7,8 @@
   display: flex;
   flex: none;
   flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
   border-top: var(--hairline-width) solid var(--hairline);
   background: var(--ground);
 }
@@ -72,7 +74,7 @@
 .bar {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-2);
   height: calc(var(--hit) + 10px);
   padding: 4px var(--space-2) 4px var(--space-3);
   border-bottom: var(--hairline-width) solid var(--hairline);
@@ -81,9 +83,15 @@
   container: bar / inline-size;
 }
 
-/* A narrow bar drops the variant's long name: its tab names it already. */
-@container bar (width < 860px) {
+/* A narrow bar drops the variant's long name, then inline window facts, so controls never overflow. */
+@container bar (width < 920px) {
   .name {
+    display: none;
+  }
+}
+
+@container bar (width < 780px) {
+  .facts {
     display: none;
   }
 }

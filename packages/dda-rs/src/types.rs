@@ -16,12 +16,13 @@ pub struct TimeRange {
     pub end: f64,
 }
 
-/// Preprocessing options
-/// Note: Preprocessing should be done before DDA analysis, not by this package
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Zero-phase Butterworth bandpass and notch preprocessing options applied per channel before DDA.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PreprocessingOptions {
     pub highpass: Option<f64>,
     pub lowpass: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notch: Option<f64>,
 }
 
 /// Algorithm variant selection

@@ -354,6 +354,18 @@ pub struct DdaArgs {
     #[arg(long)]
     pub sr: Option<f64>,
 
+    /// Zero-phase Butterworth highpass cutoff in Hz
+    #[arg(long)]
+    pub highpass: Option<f64>,
+
+    /// Zero-phase Butterworth lowpass cutoff in Hz
+    #[arg(long)]
+    pub lowpass: Option<f64>,
+
+    /// Zero-phase power-line notch frequency in Hz (e.g. 50 or 60)
+    #[arg(long)]
+    pub notch: Option<f64>,
+
     #[command(flatten)]
     pub reference: ReferenceArgs,
 }

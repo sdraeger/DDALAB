@@ -15,6 +15,12 @@ export interface DdaForm {
   dm: string;
   order: string;
   nrTau: string;
+  /** Optional zero-phase Butterworth highpass cutoff in Hz (empty = off). */
+  highpass?: string;
+  /** Optional zero-phase Butterworth lowpass cutoff in Hz (empty = off). */
+  lowpass?: string;
+  /** Optional zero-phase power-line notch frequency in Hz ("" | "50" | "60"). */
+  notch?: "" | "50" | "60";
 }
 
 export interface DdaDraft extends Omit<DdaForm, "variants"> {
@@ -141,6 +147,9 @@ export const DEFAULT_FORM: DdaForm = {
   dm: String(STANDARD.dm),
   order: String(STANDARD.order),
   nrTau: String(STANDARD.nrTau),
+  highpass: "",
+  lowpass: "",
+  notch: "",
 };
 
 /** Positions in the "ST CT CD RESERVED DE SY" mask (`SELECT_MASK_SIZE` in dda-rs `variants.rs`). */
@@ -187,14 +196,40 @@ export function readSettings(form: Omit<DdaForm, "variants">, variants: VariantI
       nrTau,
     };
   }
-  return { errors, windowLength, windowStep, model };
+  const parseOptionalHz = (raw: string | undefined, key: "highpass" | "lowpass", label: string) => {
+    const text = (raw ?? "").trim();
+    if (text === "") return null;
+    const value = Number(text);
+    if (Number.isFinite(value) && value > 0) return value;
+    errors[key] = `${label} must be a positive frequency in Hz`;
+    return null;
+  };
+  const highpass = parseOptionalHz(form.highpass, "highpass", "Highpass");
+  const lowpass = parseOptionalHz(form.lowpass, "lowpass", "Lowpass");
+  if (highpass !== null && lowpass !== null && highpass >= lowpass) {
+    errors.lowpass = "Lowpass must be above highpass";
+  }
+  const notchRaw = (form.notch ?? "").trim();
+  const notch = notchRaw === "50" || notchRaw === "60" ? Number(notchRaw) : null;
+
+  return { errors, windowLength, windowStep, model, preprocessing: { highpass, lowpass, notch } };
 }
 
 export function validateRequest(
   draft: DdaDraft,
   info: RecordingInfo,
 ): { request?: DDARequest; errors: Record<string, string> } {
-  const { errors, windowLength, windowStep, model } = readSettings(draft, draft.variants);
+  const { errors, windowLength, windowStep, model, preprocessing } = readSettings(draft, draft.variants);
+  const nyquist = info.sample_rate_hz / 2;
+  if (preprocessing.highpass !== null && preprocessing.highpass >= nyquist) {
+    errors.highpass = `Highpass must be below Nyquist (${nyquist} Hz)`;
+  }
+  if (preprocessing.lowpass !== null && preprocessing.lowpass >= nyquist) {
+    errors.lowpass = `Lowpass must be below Nyquist (${nyquist} Hz)`;
+  }
+  if (preprocessing.notch !== null && preprocessing.notch >= nyquist) {
+    errors.notch = `Notch (${preprocessing.notch} Hz) must be below Nyquist (${nyquist} Hz)`;
+  }
   const { channels } = draft;
   const pairwise = draft.variants.filter((v) => v.channel_format !== "individual");
   if (channels.length === 0) errors.channels = "Choose at least one channel";
@@ -223,13 +258,19 @@ export function validateRequest(
     channels.flatMap((i) =>
       channels.filter((j) => (directed ? j !== i : j > i)).map((j): [number, number] => [i, j]),
     );
+  const hasFilter =
+    preprocessing.highpass !== null || preprocessing.lowpass !== null || preprocessing.notch !== null;
   return {
     errors,
     request: {
       file_path: info.input_files[0],
       channels,
       time_range: { start, end },
-      preprocessing_options: { highpass: null, lowpass: null },
+      preprocessing_options: {
+        highpass: preprocessing.highpass,
+        lowpass: preprocessing.lowpass,
+        ...(preprocessing.notch !== null && { notch: preprocessing.notch }),
+      },
       algorithm_selection: {
         enabled_variants: draft.variants.map((v) => v.abbreviation),
         select_mask: mask.join(" "),
@@ -240,6 +281,7 @@ export function validateRequest(
       ...(formats.has("directed_pairs") && { cd_channel_pairs: pairs(true) }),
       model_parameters: { dm: model.dm, order: model.order, nr_tau: model.nrTau },
       model_terms: model.modelTerms,
+      ...(hasFilter && { sampling_rate: info.sample_rate_hz }),
     },
   };
 }

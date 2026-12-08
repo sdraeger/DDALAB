@@ -247,3 +247,98 @@ def test_to_dataframe_and_to_xarray_when_installed():
         ds = result.to_xarray("ST")
         assert ds["q"].shape == result.variants["ST"].q.shape
         assert list(ds.coords["row"].values) == result.variants["ST"].row_labels
+
+
+def test_quality_flags_line_noise_and_flatline_windows():
+    sfreq = 250.0
+    n = int(sfreq * 8)
+    t = np.arange(n) / sfreq
+    clean = np.sin(2 * np.pi * 10.0 * t) + 0.5 * np.sin(2 * np.pi * 4.0 * t)
+    noisy = 3.0 * np.sin(2 * np.pi * 60.0 * t) + 0.1 * np.sin(2 * np.pi * 8.0 * t)
+    flat_mid = clean.copy()
+    flat_mid[500:1000] = 0.0
+    data = np.vstack([clean, noisy, flat_mid])
+
+    report = ddalab.quality(
+        data,
+        sfreq=sfreq,
+        channels=["clean", "noisy60", "flat_mid"],
+        window_length=200,
+        window_step=100,
+    )
+    assert report["sample_rate_hz"] == sfreq
+    assert report["total_windows"] > 0
+    assert 1 in report["excluded_channels"]
+    assert 0 not in report["excluded_channels"]
+    assert report["channels"][1]["excluded_line_noise"] is True
+    assert report["channels"][2]["flatline_window_count"] > 0
+
+    file_report = ddalab.quality(EDF, window_length=200, window_step=100)
+    assert len(file_report["channels"]) == len(ddalab.read(EDF).ch_names)
+    assert file_report["total_windows"] > 0
+
+
+def test_delay_landscape_sweeps_upper_triangle_and_finds_best_pair():
+    recording = ddalab.read(EDF)
+    res = ddalab.delay_landscape(
+        recording,
+        delay_min=1,
+        delay_max=8,
+        wl=128,
+        ws=64,
+        channels=[0],
+    )
+    assert res["delays"] == list(range(1, 9))
+    assert len(res["mean_fit_error"]) == 8
+    assert res["mean_fit_error"][0][0] is None
+    assert res["mean_fit_error"][0][1] is not None
+    t1, t2 = res["best_pair"]
+    assert 1 <= t1 < t2 <= 8
+    assert res["min_fit_error"] > 0.0
+    assert res["windows"] > 0
+
+
+def test_classify_arrays_separates_synthetic_classes():
+    rng = np.random.default_rng(7)
+    sfreq = 256.0
+    t = np.arange(int(sfreq * 2)) / sfreq
+    segments = []
+    labels = []
+    groups = []
+    for subj in range(3):
+        for label, hz in (("slow", 4.0), ("fast", 18.0)):
+            s = np.sin(2 * np.pi * hz * t)
+            seg = np.vstack([
+                s + 0.25 * rng.standard_normal(t.size),
+                0.5 * s + 0.25 * rng.standard_normal(t.size),
+            ])
+            segments.append(seg)
+            labels.append(label)
+            groups.append(f"s{subj}")
+
+    report = ddalab.classify_arrays(
+        segments,
+        labels,
+        groups=groups,
+        ch_names=["A", "B"],
+        wl=128,
+        ws=64,
+        order=2,
+        n_terms=2,
+        delay_range=(1, 4),
+        folds=3,
+    )
+    assert report["classes"] == ["fast", "slow"]
+    assert report["nested_score"] > 0.85
+    assert "model" in report
+
+
+def test_run_with_preprocessing_bandpass_and_notch():
+    raw = ddalab.run(EDF, wl=100, ws=50, channels=[0])
+    filtered = ddalab.run(EDF, wl=100, ws=50, channels=[0], highpass=1.0, lowpass=40.0, notch=60.0)
+    assert filtered.variants["ST"].q.shape == raw.variants["ST"].q.shape
+    assert np.all(np.isfinite(filtered.variants["ST"].q))
+    pre = filtered.document["reproduction"]["request"]["preprocessing_options"]
+    assert pre["highpass"] == 1.0
+    assert pre["lowpass"] == 40.0
+    assert pre["notch"] == 60.0

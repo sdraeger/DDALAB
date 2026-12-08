@@ -401,10 +401,11 @@ async function gatherFigureData(record: AnalysisRecord, variantId?: string): Pro
   const shaNote = shaEntries.length > 0 ? `sha256:${shaEntries[0][1].slice(0, 12)}` : "sha256:unhashed";
   const refNote = repro.reference ? `ref:${repro.reference.reference.kind}` : "ref:recorded";
   const pre = repro.request.preprocessing_options;
-  const filtNote =
-    pre.highpass !== null || pre.lowpass !== null
-      ? `filter:${pre.highpass ?? 0}–${pre.lowpass ?? "Nyq"}Hz`
-      : "filter:none";
+  const filtParts = [
+    pre.highpass !== null || pre.lowpass !== null ? `${pre.highpass ?? 0}–${pre.lowpass ?? "Nyq"}Hz` : "",
+    pre.notch ? `notch${pre.notch}Hz` : "",
+  ].filter(Boolean);
+  const filtNote = filtParts.length > 0 ? `filter:${filtParts.join("+")}` : "filter:none";
   const commitNote = repro.git_commit ? `@${repro.git_commit.slice(0, 7)}` : "";
   const provenance = `DDALAB ${repro.engine_version}${commitNote} · ${shaNote} · ${refNote} · ${filtNote} · terms [${repro.model_terms.join(",")}] · ${manifest.created_at_iso.slice(0, 19)}Z`;
 

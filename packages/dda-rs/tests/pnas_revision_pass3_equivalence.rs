@@ -45,10 +45,7 @@ fn request(samples_len: usize, enabled_variants: Vec<String>) -> DDARequest {
             start: 0.0,
             end: samples_len.saturating_sub(1) as f64,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants,
             select_mask: None,

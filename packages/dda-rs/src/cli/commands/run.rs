@@ -175,6 +175,12 @@ pub fn analyze_open(job: Job, files: &FileSet, reader: &dyn Reader) -> Result<An
         return Err(input(format!("{file} has no analysis channel to run on")));
     }
     request.channels = Some(channels);
+    if request.sampling_rate.is_none()
+        && crate::preprocessing::FilterSpec::from_options(&request.preprocessing_options)
+            .is_active()
+    {
+        request.sampling_rate = Some(info.sample_rate_hz);
+    }
     job.timing
         .resolve(&mut request, info.sample_rate_hz)
         .map_err(|e| input(format!("{file}: {e}")))?;

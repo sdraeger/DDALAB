@@ -88,7 +88,7 @@ export function cancelBatch() {
 
 /** Starts a batch of `recordings` with the settings of this moment. */
 export function startBatch(
-  settings: Pick<BatchRecord, "channels" | "interval" | "root" | "handle" | "remote">,
+  settings: Pick<BatchRecord, "channels" | "interval" | "root" | "handle" | "remote" | "excludeNoisy">,
   recordings: BatchInput[],
 ) {
   const batch: BatchRecord = {
@@ -200,9 +200,29 @@ async function runOne(batch: BatchRecord, recording: BatchInput): Promise<BatchR
     const interval = intervalFor(batch.interval, info, path);
     const refusal = channels.error ?? interval.error;
     if (refusal) return failOpened(refusal);
+    let selectedChannels = channels.channels;
+    const qualityWarnings: string[] = [];
+    if (batch.excludeNoisy && selectedChannels.length > 0) {
+      const wl = Math.max(16, Number(batch.form.windowLength) || 200);
+      const ws = Math.max(1, Math.min(wl, Number(batch.form.windowStep) || 100));
+      const report = await engine
+        .quality(opened.id, { window_length: wl, window_step: ws, channels: selectedChannels })
+        .catch(() => null);
+      if (report && report.excluded_channels.length > 0) {
+        const dropSet = new Set(report.excluded_channels);
+        const droppedLabels = report.channels.filter((c) => dropSet.has(c.channel_index)).map((c) => c.label);
+        selectedChannels = selectedChannels.filter((c) => !dropSet.has(c));
+        qualityWarnings.push(
+          `Excluded ${droppedLabels.length} line-noise ${droppedLabels.length === 1 ? "channel" : "channels"}: ${droppedLabels.join(", ")}`,
+        );
+        if (selectedChannels.length === 0) {
+          return failOpened(`${path}: all selected channels were excluded by line-noise quality rules`);
+        }
+      }
+    }
     const chosen = (await variants).filter((v) => batch.form.variants.includes(v.abbreviation));
     const { startS, endS } = interval;
-    const draft = { ...batch.form, variants: chosen, channels: channels.channels, startS, endS };
+    const draft = { ...batch.form, variants: chosen, channels: selectedChannels, startS, endS };
     const checked = validateRequest(draft, info);
     if (!checked.request) return failOpened(Object.values(checked.errors)[0]);
     // The document names the file by its path in the dataset, as `ddalab batch --bids-dir <folder>` run beside it does.
@@ -248,7 +268,7 @@ async function runOne(batch: BatchRecord, recording: BatchInput): Promise<BatchR
       path,
       status: "ok",
       resultId: record.id,
-      warnings: [...info.warnings, ...channels.warnings, ...interval.warnings],
+      warnings: [...info.warnings, ...channels.warnings, ...interval.warnings, ...qualityWarnings],
     };
   } catch (error) {
     return failOpened(messageOf(error));

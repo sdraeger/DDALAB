@@ -242,8 +242,9 @@ impl DdaArgs {
                 end: f64::MAX,
             },
             preprocessing_options: PreprocessingOptions {
-                highpass: None,
-                lowpass: None,
+                highpass: self.highpass,
+                lowpass: self.lowpass,
+                notch: self.notch,
             },
             algorithm_selection: AlgorithmSelection {
                 select_mask: Some(select_mask(&variants)),

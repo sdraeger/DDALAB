@@ -616,10 +616,7 @@ fn fast_request() -> DDARequest {
             start: 0.0,
             end: f64::INFINITY,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants: vec!["ST".to_string()],
             select_mask: None,

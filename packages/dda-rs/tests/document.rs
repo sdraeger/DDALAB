@@ -108,10 +108,7 @@ fn request(variants: &[&str]) -> DDARequest {
             start: 0.0,
             end: f64::INFINITY,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants: variants.iter().map(|v| v.to_string()).collect(),
             select_mask: None,

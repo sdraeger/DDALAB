@@ -255,12 +255,46 @@ const Channels = memo(function Channels(props: {
   const checkQuality = useCallback(() => {
     if (checkingQuality || info.sample_count === 0 || analysis.length === 0) return;
     setCheckingQuality(true);
-    const rows = Math.min(info.sample_count, Math.max(256, Math.round(info.sample_rate_hz * 10)));
-    const row0 = Math.max(0, Math.floor((info.sample_count - rows) / 2));
+    const form = useStore.getState().ddaForm;
+    const wl = Math.max(16, Number(form.windowLength) || 200);
+    const ws = Math.max(1, Math.min(wl, Number(form.windowStep) || 100));
     engine
-      .raw(recordingId, row0, rows)
-      .then((buf) => setQuality(assessChannelQuality(buf, analysis.length, info.sample_rate_hz)))
-      .catch(() => setQuality(null))
+      .quality(recordingId, { window_length: wl, window_step: ws })
+      .then((report) => {
+        const mapped: ChannelQuality[] = report.channels.map((ch) => {
+          const flags: ChannelQuality["flags"] = [];
+          if (ch.excluded_line_noise) flags.push("60 Hz");
+          if (
+            ch.flatline_window_count > 0 &&
+            ch.flatline_window_count >= Math.ceil(report.total_windows * 0.5)
+          ) {
+            flags.push("flat");
+          } else if (
+            ch.masked_window_count > 0 &&
+            ch.masked_window_count >= Math.ceil(report.total_windows * 0.25)
+          ) {
+            flags.push("clipped");
+          }
+          return {
+            channel: ch.channel_index,
+            std: ch.median_window_std,
+            flatFraction: report.total_windows > 0 ? ch.flatline_window_count / report.total_windows : 0,
+            clippedFraction: report.total_windows > 0 ? ch.masked_window_count / report.total_windows : 0,
+            line50Fraction: 0,
+            line60Fraction: ch.line_power_ratio,
+            flags,
+          };
+        });
+        setQuality(mapped);
+      })
+      .catch(() => {
+        const rows = Math.min(info.sample_count, Math.max(256, Math.round(info.sample_rate_hz * 10)));
+        const row0 = Math.max(0, Math.floor((info.sample_count - rows) / 2));
+        return engine
+          .raw(recordingId, row0, rows)
+          .then((buf) => setQuality(assessChannelQuality(buf, analysis.length, info.sample_rate_hz)))
+          .catch(() => setQuality(null));
+      })
       .finally(() => setCheckingQuality(false));
   }, [analysis.length, checkingQuality, info.sample_count, info.sample_rate_hz, recordingId]);
 

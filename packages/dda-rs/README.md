@@ -46,10 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             start: 0.0,
             end: 511.0,
         },
-        preprocessing_options: PreprocessingOptions {
-            highpass: None,
-            lowpass: None,
-        },
+        preprocessing_options: PreprocessingOptions::default(),
         algorithm_selection: AlgorithmSelection {
             enabled_variants: vec!["ST".to_string(), "CD".to_string()],
             select_mask: None,
