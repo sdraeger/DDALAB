@@ -112,10 +112,12 @@ pub(crate) fn solve_basic_windows(
 ) -> Result<Vec<WindowSolutions>> {
     match solver {
         BasicSolver::Cpu => {
-            // Solving each problem as it is built keeps one design matrix per thread in memory
+            let layout = super::normal_equations::Layout::new(jobs, model.primary_terms.len());
             Ok(prepared_windows
                 .par_iter()
-                .map(|prepared| solve_window_on_cpu(prepared, jobs, model))
+                .map(|prepared| {
+                    super::normal_equations::solve_window_fast_cpu(prepared, &layout, jobs, model)
+                })
                 .collect())
         }
         #[cfg(all(feature = "cuda", target_os = "linux"))]

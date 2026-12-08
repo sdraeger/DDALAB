@@ -17,10 +17,19 @@
 //! best terms. The search score is optimistic, since the same folds chose the structure; the nested score repeats the
 //! whole search inside each outer fold and predicts the held-out fold with the structure that search chose.
 
-use crate::engine::{model::nr_multicombinations as model_term_count, run_request_on_matrix};
+use crate::engine::{
+    analysis_window_count,
+    dataset::AnalysisBounds,
+    model::{nr_multicombinations as model_term_count, ModelSpec},
+    normal_equations::{BasisChannelGram, Layout, solve_window_fast_cpu},
+    regression_batch::BasicJobs,
+    run_request_on_matrix,
+    window::{ColumnDataset, PreparedWindow},
+};
 use crate::error::{DDAError, Result};
 use crate::types::*;
 use nalgebra::{DMatrix, DVector};
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -418,9 +427,11 @@ impl FeatureCache<'_> {
         if let Some(found) = self.known.lock().unwrap().get(structure) {
             return Ok(found.clone());
         }
-        let rows = self
-            .segments
-            .par_iter()
+        #[cfg(not(target_arch = "wasm32"))]
+        let iter = self.segments.par_iter();
+        #[cfg(target_arch = "wasm32")]
+        let iter = self.segments.iter();
+        let rows = iter
             .map(|s| {
                 features(structure, self.config, &s.samples)
                     .map_err(|e| invalid(format!("{}: {e}", s.source)))
@@ -444,8 +455,11 @@ impl FeatureCache<'_> {
         config: &SearchConfig,
         classes: &[String],
     ) -> Result<Vec<Scored>> {
-        let mut scored = structures
-            .into_par_iter()
+        #[cfg(not(target_arch = "wasm32"))]
+        let iter = structures.into_par_iter();
+        #[cfg(target_arch = "wasm32")]
+        let iter = structures.into_iter();
+        let mut scored = iter
             .map(|structure| {
                 let x = self.get(&structure)?;
                 let predicted = cross_validate(&x, y, groups, members, config, classes);
@@ -465,6 +479,323 @@ impl FeatureCache<'_> {
         Ok(scored)
     }
 
+    /// Precomputes features for all `term_sets` sharing the same `delays` by building each
+    /// `(segment, window, channel)` full-basis `(M+1)x(M+1)` Gram matrix once and solving every
+    /// term subset in O(k^3) with stack Cholesky (SVD fallback only when ill-conditioned/NaN).
+    fn precompute_term_batch(&self, term_sets: &[Vec<i32>], delays: &[i32]) -> Result<()> {
+        let missing: Vec<&Vec<i32>> = {
+            let known = self.known.lock().unwrap();
+            term_sets
+                .iter()
+                .filter(|t| {
+                    !known.contains_key(&Structure {
+                        terms: (*t).clone(),
+                        delays: delays.to_vec(),
+                    })
+                })
+                .collect()
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let (wl, ws, dm, order) = self.config;
+        let full_count = model_term_count(delays.len(), order as usize);
+        let all_term_ids: Vec<i32> = (1..=full_count as i32).collect();
+        let full_req = request(
+            &Structure {
+                terms: all_term_ids,
+                delays: delays.to_vec(),
+            },
+            self.config,
+            self.segments
+                .first()
+                .and_then(|s| s.samples.first())
+                .map_or(1, Vec::len),
+            wl as usize + 2 * dm as usize + delays.iter().copied().max().unwrap_or(0) as usize + 1,
+        );
+        let full_model = ModelSpec::from_request(&full_req)?;
+        let subset_indices: Vec<Vec<usize>> = missing
+            .iter()
+            .map(|t| t.iter().map(|&id| (id - 1) as usize).collect())
+            .collect();
+
+        let compute_segment = |seg: &Segment| -> Result<Vec<Vec<f64>>> {
+            let channels = seg.samples.first().map_or(0, Vec::len);
+            let rows = seg.samples.len();
+            if channels == 0 || rows == 0 {
+                return Err(invalid(format!("{}: empty segment", seg.source)));
+            }
+            let bounds = AnalysisBounds {
+                start: 0,
+                len: rows,
+            };
+            let n_win = analysis_window_count(&bounds, &full_model)
+                .map_err(|e| invalid(format!("{}: {e}", seg.source)))?;
+            let col_ds = ColumnDataset::from_rows(&seg.samples, 0, rows, channels, dm as usize);
+            let windows: Vec<PreparedWindow> = (0..n_win)
+                .map(|w| col_ds.prepare_window(w * ws as usize, &full_model))
+                .collect::<Result<Vec<_>>>()
+                .map_err(|e| invalid(format!("{}: {e}", seg.source)))?;
+
+            // Build full-basis Gram matrices once per (window, channel).
+            let grams: Vec<Vec<BasisChannelGram>> = windows
+                .iter()
+                .map(|win| {
+                    (0..channels)
+                        .map(|c| BasisChannelGram::compute(win, c, &full_model.primary_terms))
+                        .collect()
+                })
+                .collect();
+
+            // Solve every candidate term subset from the precomputed Gram matrices.
+            let mut per_subset = Vec::with_capacity(missing.len());
+            for (s_idx, indices) in subset_indices.iter().enumerate() {
+                let k = indices.len();
+                let mut feat = Vec::with_capacity(channels * (k + 1));
+                let mut sub_model_opt: Option<ModelSpec> = None;
+                for c in 0..channels {
+                    let mut coeff_sums = vec![0.0_f64; k];
+                    let mut coeff_counts = vec![0usize; k];
+                    let mut err_sum = 0.0_f64;
+                    let mut err_count = 0usize;
+                    for w in 0..n_win {
+                        let solved = match grams[w][c].solve_subset(indices) {
+                            Some(b) => b,
+                            None => {
+                                let sub_model = sub_model_opt.get_or_insert_with(|| ModelSpec {
+                                    dm: full_model.dm,
+                                    window_length: full_model.window_length,
+                                    window_step: full_model.window_step,
+                                    max_delay: full_model.max_delay,
+                                    primary_terms: indices
+                                        .iter()
+                                        .map(|&i| full_model.primary_terms[i].clone())
+                                        .collect(),
+                                });
+                                let st_ch = [c];
+                                let jobs = BasicJobs {
+                                    channel_count: channels,
+                                    st_channels: &st_ch,
+                                    ct_groups: &[],
+                                    de_groups: &[],
+                                    cd_pairs: &[],
+                                    sy_pairs: &[],
+                                };
+                                let lay = Layout::new(&jobs, k);
+                                solve_window_fast_cpu(&windows[w], &lay, &jobs, sub_model).st[c]
+                                    .clone()
+                                    .unwrap()
+                            }
+                        };
+                        for j in 0..k {
+                            let v = solved.coefficients[j];
+                            if v.is_finite() {
+                                coeff_sums[j] += v;
+                                coeff_counts[j] += 1;
+                            }
+                        }
+                        if solved.rmse.is_finite() {
+                            err_sum += solved.rmse;
+                            err_count += 1;
+                        }
+                    }
+                    for j in 0..k {
+                        feat.push(if coeff_counts[j] == 0 {
+                            f64::NAN
+                        } else {
+                            coeff_sums[j] / coeff_counts[j] as f64
+                        });
+                    }
+                    feat.push(if err_count == 0 {
+                        f64::NAN
+                    } else {
+                        err_sum / err_count as f64
+                    });
+                }
+                let _ = s_idx;
+                per_subset.push(feat);
+            }
+            Ok(per_subset)
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let per_seg: Vec<Vec<Vec<f64>>> = self
+            .segments
+            .par_iter()
+            .map(compute_segment)
+            .collect::<Result<Vec<_>>>()?;
+        #[cfg(target_arch = "wasm32")]
+        let per_seg: Vec<Vec<Vec<f64>>> = self
+            .segments
+            .iter()
+            .map(compute_segment)
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut known = self.known.lock().unwrap();
+        for (s_idx, terms) in missing.iter().enumerate() {
+            let rows: Vec<Vec<f64>> = per_seg.iter().map(|seg| seg[s_idx].clone()).collect();
+            known.insert(
+                Structure {
+                    terms: (*terms).clone(),
+                    delays: delays.to_vec(),
+                },
+                std::sync::Arc::new(rows),
+            );
+        }
+        Ok(())
+    }
+
+    /// Precomputes features for delay pairs `[a, b]` (`a < b`) grouped by `max_delay = b`,
+    /// preparing each segment's windows only once per `b` instead of once per pair.
+    fn precompute_delay_batch(&self, terms: &[i32], delay_pairs: &[[i32; 2]]) -> Result<()> {
+        let missing: Vec<[i32; 2]> = {
+            let known = self.known.lock().unwrap();
+            delay_pairs
+                .iter()
+                .copied()
+                .filter(|d| {
+                    !known.contains_key(&Structure {
+                        terms: terms.to_vec(),
+                        delays: d.to_vec(),
+                    })
+                })
+                .collect()
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let (wl, ws, dm, order) = self.config;
+        let mut by_max: BTreeMap<i32, Vec<[i32; 2]>> = BTreeMap::new();
+        for pair in missing {
+            by_max.entry(pair[0].max(pair[1])).or_default().push(pair);
+        }
+
+        // Pre-transpose each segment once across all max_delays.
+        let col_datasets: Vec<ColumnDataset> = self
+            .segments
+            .iter()
+            .map(|seg| {
+                let channels = seg.samples.first().map_or(0, Vec::len);
+                ColumnDataset::from_rows(&seg.samples, 0, seg.samples.len(), channels, dm as usize)
+            })
+            .collect();
+
+        let groups: Vec<(i32, Vec<[i32; 2]>)> = by_max.into_iter().collect();
+        let compute_group = |(_max_d, pairs): &(i32, Vec<[i32; 2]>)| -> Result<Vec<([i32; 2], Vec<Vec<f64>>)>> {
+            let models: Vec<ModelSpec> = pairs
+                .iter()
+                .map(|pair| {
+                    let req = request(
+                        &Structure {
+                            terms: terms.to_vec(),
+                            delays: pair.to_vec(),
+                        },
+                        self.config,
+                        1,
+                        wl as usize + 2 * dm as usize + pair[1] as usize + 1,
+                    );
+                    ModelSpec::from_request(&req)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let first_model = &models[0];
+            let k = first_model.primary_terms.len();
+            let mut per_pair: Vec<Vec<Vec<f64>>> =
+                vec![Vec::with_capacity(self.segments.len()); pairs.len()];
+
+            for (seg_idx, seg) in self.segments.iter().enumerate() {
+                let col_ds = &col_datasets[seg_idx];
+                let channels = col_ds.cols;
+                let bounds = AnalysisBounds {
+                    start: 0,
+                    len: col_ds.rows,
+                };
+                let n_win = analysis_window_count(&bounds, first_model)
+                    .map_err(|e| invalid(format!("{}: {e}", seg.source)))?;
+                let windows: Vec<PreparedWindow> = (0..n_win)
+                    .map(|w| col_ds.prepare_window(w * ws as usize, first_model))
+                    .collect::<Result<Vec<_>>>()
+                    .map_err(|e| invalid(format!("{}: {e}", seg.source)))?;
+                let all_ch: Vec<usize> = (0..channels).collect();
+                let jobs = BasicJobs {
+                    channel_count: channels,
+                    st_channels: &all_ch,
+                    ct_groups: &[],
+                    de_groups: &[],
+                    cd_pairs: &[],
+                    sy_pairs: &[],
+                };
+                let layout = Layout::new(&jobs, k);
+                for (p_idx, model) in models.iter().enumerate() {
+                    let mut coeff_sums = vec![vec![0.0_f64; k]; channels];
+                    let mut coeff_counts = vec![vec![0usize; k]; channels];
+                    let mut err_sums = vec![0.0_f64; channels];
+                    let mut err_counts = vec![0usize; channels];
+                    for win in &windows {
+                        let sol = solve_window_fast_cpu(win, &layout, &jobs, model);
+                        for c in 0..channels {
+                            if let Some(ref b) = sol.st[c] {
+                                for j in 0..k {
+                                    let v = b.coefficients[j];
+                                    if v.is_finite() {
+                                        coeff_sums[c][j] += v;
+                                        coeff_counts[c][j] += 1;
+                                    }
+                                }
+                                if b.rmse.is_finite() {
+                                    err_sums[c] += b.rmse;
+                                    err_counts[c] += 1;
+                                }
+                            }
+                        }
+                    }
+                    let mut feat = Vec::with_capacity(channels * (k + 1));
+                    for c in 0..channels {
+                        for j in 0..k {
+                            feat.push(if coeff_counts[c][j] == 0 {
+                                f64::NAN
+                            } else {
+                                coeff_sums[c][j] / coeff_counts[c][j] as f64
+                            });
+                        }
+                        feat.push(if err_counts[c] == 0 {
+                            f64::NAN
+                        } else {
+                            err_sums[c] / err_counts[c] as f64
+                        });
+                    }
+                    per_pair[p_idx].push(feat);
+                }
+            }
+            let _ = order;
+            Ok(pairs.iter().copied().zip(per_pair).collect())
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let computed: Vec<Vec<([i32; 2], Vec<Vec<f64>>)>> = groups
+            .par_iter()
+            .map(compute_group)
+            .collect::<Result<Vec<_>>>()?;
+        #[cfg(target_arch = "wasm32")]
+        let computed: Vec<Vec<([i32; 2], Vec<Vec<f64>>)>> = groups
+            .iter()
+            .map(compute_group)
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut known = self.known.lock().unwrap();
+        for batch in computed {
+            for (pair, rows) in batch {
+                known.insert(
+                    Structure {
+                        terms: terms.to_vec(),
+                        delays: pair.to_vec(),
+                    },
+                    std::sync::Arc::new(rows),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The term search, then the delay search with the best terms, on `members`.
     fn search(
         &self,
@@ -475,7 +806,9 @@ impl FeatureCache<'_> {
         classes: &[String],
     ) -> Result<Vec<Scored>> {
         let count = model_term_count(config.delays.len(), config.order as usize);
-        let by_terms = term_sets(count, config.n_terms)
+        let term_list = term_sets(count, config.n_terms);
+        self.precompute_term_batch(&term_list, &config.delays)?;
+        let by_terms = term_list
             .into_iter()
             .map(|terms| Structure {
                 terms,
@@ -485,11 +818,15 @@ impl FeatureCache<'_> {
         let terms = self.rank(by_terms, members, y, groups, config, classes)?;
         let best_terms = terms[0].structure.terms.clone();
         let [low, high] = config.delay_range;
-        let by_delays = (low..=high)
-            .flat_map(|a| (a + 1..=high).map(move |b| vec![a, b]))
+        let delay_pairs: Vec<[i32; 2]> = (low..=high)
+            .flat_map(|a| (a + 1..=high).map(move |b| [a, b]))
+            .collect();
+        self.precompute_delay_batch(&best_terms, &delay_pairs)?;
+        let by_delays = delay_pairs
+            .into_iter()
             .map(|delays| Structure {
                 terms: best_terms.clone(),
-                delays,
+                delays: delays.to_vec(),
             })
             .collect();
         let mut ranked = self.rank(by_delays, members, y, groups, config, classes)?;

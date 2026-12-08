@@ -1,6 +1,5 @@
 pub mod blocks;
 pub mod ccd_stats;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod classify;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cli;

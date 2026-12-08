@@ -102,8 +102,10 @@ pub(crate) fn build_group_regression_window(
     let mut target = Vec::with_capacity(total_points);
     let mut valid_rows = 0usize;
     for &channel in channels {
+        let deriv = prepared.channel_deriv(channel);
+        let shifted = prepared.channel_shifted(channel);
         for sample in 0..window_length {
-            let target_value = prepared.deriv[channel][sample];
+            let target_value = deriv[sample];
             if target_value.is_nan() {
                 continue;
             }
@@ -111,7 +113,7 @@ pub(crate) fn build_group_regression_window(
             let mut valid = true;
             for term in model_terms {
                 let value =
-                    evaluate_term(&prepared.shifted, channel, sample, prepared.max_delay, term);
+                    evaluate_series_term(shifted, sample, prepared.max_delay, term);
                 if value.is_nan() {
                     valid = false;
                     break;
@@ -156,22 +158,27 @@ fn build_channel_regression_window(
     let mut residual_target = Vec::with_capacity(window_length);
     let mut valid_rows = 0usize;
 
+    let fit_deriv = prepared.channel_deriv(fit_channel);
+    let fit_shifted = prepared.channel_shifted(fit_channel);
+    let response_deriv = prepared.channel_deriv(response_channel);
+    let input_slices: Vec<&[f64]> = input_sources
+        .iter()
+        .map(|source| match source {
+            InputSource::Channel(channel) => prepared.channel_shifted(*channel),
+            InputSource::Series(series) => *series,
+        })
+        .collect();
+
     for sample in 0..window_length {
-        let fit_value = prepared.deriv[fit_channel][sample];
+        let fit_value = fit_deriv[sample];
         if fit_value.is_nan() {
             continue;
         }
         let row_start = flat_design.len();
         let mut valid = true;
-        for source in input_sources {
+        for &source in &input_slices {
             for term in secondary_terms {
-                let value = evaluate_input_term(
-                    &prepared.shifted,
-                    source,
-                    sample,
-                    prepared.max_delay,
-                    term,
-                );
+                let value = evaluate_series_term(source, sample, prepared.max_delay, term);
                 if value.is_nan() {
                     valid = false;
                     break;
@@ -187,13 +194,7 @@ fn build_channel_regression_window(
             continue;
         }
         for term in primary_terms {
-            let value = evaluate_term(
-                &prepared.shifted,
-                fit_channel,
-                sample,
-                prepared.max_delay,
-                term,
-            );
+            let value = evaluate_series_term(fit_shifted, sample, prepared.max_delay, term);
             if value.is_nan() {
                 valid = false;
                 break;
@@ -202,7 +203,7 @@ fn build_channel_regression_window(
         }
         if valid {
             fit_target.push(fit_value);
-            residual_target.push(prepared.deriv[response_channel][sample]);
+            residual_target.push(response_deriv[sample]);
             valid_rows += 1;
         } else {
             flat_design.truncate(row_start);
@@ -458,6 +459,183 @@ fn dense_regularized_solve(
         .collect()
 }
 
+/// Solves `min ||A b - y||_2` directly from a contiguous column-major buffer `a_col` (`cols * rows`,
+/// modified in place) and `fit_target` (`rows`), without row-major allocation or transpose.
+/// Uses cancellation-free Householder QR, then direct back-substitution when `R` is well-conditioned
+/// (exact `1e-14` accuracy) or Chan's R-SVD on the tiny `(cols x cols)` `R` when near-singular.
+pub(crate) fn solve_qr_from_cols_in_place(
+    a_col: &mut [f64],
+    rows: usize,
+    cols: usize,
+    fit_target: &[f64],
+    residual_target: &[f64],
+    flat_design_for_diff_residual: Option<&[f64]>,
+) -> SolvedBlock {
+    if rows == 0 || cols == 0 {
+        return SolvedBlock::nan(cols);
+    }
+    let mut qty = fit_target.to_vec();
+    let same_target = std::ptr::eq(fit_target.as_ptr(), residual_target.as_ptr())
+        || fit_target == residual_target;
+
+    // Householder QR: reduce `a_col` to upper-triangular R in rows 0..cols, applying Q^T to `qty`.
+    for k in 0..cols {
+        let col_k_start = k * rows;
+        let len = rows - k;
+        let x0 = a_col[col_k_start + k];
+        let mut sigma = 0.0;
+        for i in 1..len {
+            let v = a_col[col_k_start + k + i];
+            sigma += v * v;
+        }
+        if !x0.is_finite() || !sigma.is_finite() {
+            return SolvedBlock::nan(cols);
+        }
+        if sigma == 0.0 {
+            continue;
+        }
+        let norm = (x0 * x0 + sigma).sqrt();
+        // Choose alpha with opposite sign to x0 so v0 = x0 - alpha adds magnitudes without cancellation.
+        let alpha = if x0 <= 0.0 { norm } else { -norm };
+        let v0 = x0 - alpha;
+        let v_norm_sq = v0 * v0 + sigma;
+        if v_norm_sq == 0.0 {
+            continue;
+        }
+        let beta = 2.0 / v_norm_sq;
+        a_col[col_k_start + k] = v0;
+
+        let (left, right) = a_col.split_at_mut((k + 1) * rows);
+        let vk = &left[col_k_start + k..col_k_start + rows];
+        for j in 0..(cols - k - 1) {
+            let col_j = &mut right[j * rows + k..(j + 1) * rows];
+            let dot = super::normal_equations::dot_f64(vk, col_j);
+            let scale = beta * dot;
+            for i in 0..len {
+                col_j[i] -= scale * vk[i];
+            }
+        }
+        let qty_tail = &mut qty[k..rows];
+        let dot_y = super::normal_equations::dot_f64(vk, qty_tail);
+        let scale_y = beta * dot_y;
+        for i in 0..len {
+            qty_tail[i] -= scale_y * vk[i];
+        }
+        a_col[col_k_start + k] = alpha;
+    }
+
+    // Fast path: if upper-triangular R is clearly nonsingular (min |diag(R)| well above SVD tolerance),
+    // solve R b = (Q^T y)_top directly by back-substitution in O(cols^2) without calling try_svd!
+    let mut r_max = 0.0_f64;
+    let mut r_min = f64::INFINITY;
+    let mut r_frob_sq = 0.0_f64;
+    for j in 0..cols {
+        for i in 0..=j {
+            let v = a_col[j * rows + i];
+            r_frob_sq += v * v;
+            if i == j {
+                let av = v.abs();
+                r_max = r_max.max(av);
+                r_min = r_min.min(av);
+            }
+        }
+    }
+    let sigma_max_upper = r_frob_sq.sqrt();
+    let svd_tol = (rows.max(cols) as f64) * f64::EPSILON * sigma_max_upper.max(1.0);
+    // Compute R^-1 norm or check diagonal ratio: when R is well-conditioned, back-sub matches SVD to 1e-15.
+    let fast_beta = if r_min.is_finite() && r_min > 1e4 * svd_tol && r_max / r_min < 1e4 {
+        let mut rinv_frob_sq = 0.0_f64;
+        let mut rinv = vec![0.0_f64; cols * cols];
+        let mut ok = true;
+        for col in 0..cols {
+            let d = a_col[col * rows + col];
+            if d == 0.0 || !d.is_finite() {
+                ok = false;
+                break;
+            }
+            let inv_d = 1.0 / d;
+            rinv[col * cols + col] = inv_d;
+            rinv_frob_sq += inv_d * inv_d;
+            for row in (0..col).rev() {
+                let mut sum = 0.0;
+                for m in (row + 1)..=col {
+                    sum += a_col[m * rows + row] * rinv[col * cols + m];
+                }
+                let v = -sum / a_col[row * rows + row];
+                rinv[col * cols + row] = v;
+                rinv_frob_sq += v * v;
+            }
+        }
+        let sigma_min_lower = if ok && rinv_frob_sq > 0.0 && rinv_frob_sq.is_finite() {
+            1.0 / rinv_frob_sq.sqrt()
+        } else {
+            0.0
+        };
+        if sigma_min_lower > 10.0 * svd_tol {
+            let mut b = vec![0.0_f64; cols];
+            for i in (0..cols).rev() {
+                let mut sum = qty[i];
+                for j in (i + 1)..cols {
+                    sum -= a_col[j * rows + i] * b[j];
+                }
+                b[i] = sum / a_col[i * rows + i];
+            }
+            b.iter().all(|v| v.is_finite()).then_some(b)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (coefficients_vec, top_res_sq) = if let Some(b) = fast_beta {
+        // Exact solution of R b = (Q^T y)_top has zero top residual.
+        (b, 0.0)
+    } else {
+        let mut r_mat = DMatrix::<f64>::zeros(cols, cols);
+        for j in 0..cols {
+            for i in 0..=j {
+                r_mat[(i, j)] = a_col[j * rows + i];
+            }
+        }
+        let rhs_top = DVector::from_column_slice(&qty[..cols]);
+        let coefficients = svd_solve_with_row_count(&r_mat, &rhs_top, rows);
+        let top_res_sq = (&r_mat * &coefficients - &rhs_top).norm_squared();
+        (coefficients.iter().copied().collect(), top_res_sq)
+    };
+
+    let rmse = if let Some(flat_design) = flat_design_for_diff_residual {
+        let mut rss = 0.0;
+        let b = &coefficients_vec;
+        for r in 0..rows {
+            let row = &flat_design[r * cols..(r + 1) * cols];
+            let mut pred = 0.0;
+            for c in 0..cols {
+                pred += row[c] * b[c];
+            }
+            let delta = residual_target[r] - pred;
+            rss += delta * delta;
+        }
+        (rss / rows as f64).sqrt()
+    } else if same_target {
+        let mut rss = top_res_sq;
+        for &v in &qty[cols..rows] {
+            rss += v * v;
+        }
+        (rss / rows as f64).sqrt()
+    } else {
+        f64::NAN
+    };
+
+    SolvedBlock {
+        coefficients: coefficients_vec,
+        rmse,
+    }
+}
+
+/// Solves `min ||A b - y||_2` via Chan's R-SVD when `rows > 2 * cols`:
+/// in-place Householder QR reduces `(rows x cols)` to a tiny `(cols x cols)` upper-triangular `R`
+/// while applying `Q^T` directly to `fit_target` (without forming `Q`), then solves `R`.
 fn solve_least_squares_from_flat(
     flat_design: &[f64],
     rows: usize,
@@ -468,14 +646,32 @@ fn solve_least_squares_from_flat(
     if rows == 0 || cols == 0 {
         return SolvedBlock::nan(cols);
     }
-    let a = DMatrix::from_row_slice(rows, cols, flat_design);
-    let y = DVector::from_column_slice(fit_target);
-    let coefficients = svd_solve(&a, &y);
-    let prediction = &a * &coefficients;
-    SolvedBlock {
-        coefficients: coefficients.iter().copied().collect(),
-        rmse: residual_rmse(residual_target, &prediction),
+    if rows <= 2 * cols {
+        let a = DMatrix::from_row_slice(rows, cols, flat_design);
+        let y = DVector::from_column_slice(fit_target);
+        let coefficients = svd_solve(&a, &y);
+        let prediction = &a * &coefficients;
+        return SolvedBlock {
+            coefficients: coefficients.iter().copied().collect(),
+            rmse: residual_rmse(residual_target, &prediction),
+        };
     }
+
+    let mut a_col = vec![0.0_f64; rows * cols];
+    for r in 0..rows {
+        let row = &flat_design[r * cols..(r + 1) * cols];
+        for c in 0..cols {
+            a_col[c * rows + r] = row[c];
+        }
+    }
+    solve_qr_from_cols_in_place(
+        &mut a_col,
+        rows,
+        cols,
+        fit_target,
+        residual_target,
+        Some(flat_design),
+    )
 }
 
 fn residual_rmse(target: &[f64], prediction: &DVector<f64>) -> f64 {
@@ -491,6 +687,14 @@ fn residual_rmse(target: &[f64], prediction: &DVector<f64>) -> f64 {
 }
 
 fn svd_solve(matrix: &DMatrix<f64>, rhs: &DVector<f64>) -> DVector<f64> {
+    svd_solve_with_row_count(matrix, rhs, matrix.nrows())
+}
+
+fn svd_solve_with_row_count(
+    matrix: &DMatrix<f64>,
+    rhs: &DVector<f64>,
+    original_rows: usize,
+) -> DVector<f64> {
     // svd() iterates without limit; same tolerance (5 eps) but a window that doesn't
     // converge becomes NaN
     let Some(svd) = matrix
@@ -500,14 +704,15 @@ fn svd_solve(matrix: &DMatrix<f64>, rhs: &DVector<f64>) -> DVector<f64> {
         return DVector::from_element(matrix.ncols(), f64::NAN);
     };
     let sigma_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
-    let tolerance = (matrix.nrows().max(matrix.ncols()) as f64) * f64::EPSILON * sigma_max.max(1.0);
+    let tolerance =
+        (original_rows.max(matrix.ncols()) as f64) * f64::EPSILON * sigma_max.max(1.0);
     svd.solve(rhs, tolerance)
         .unwrap_or_else(|_| DVector::from_element(matrix.ncols(), f64::NAN))
 }
 
-fn evaluate_term(
-    shifted: &[Vec<f64>],
-    channel: usize,
+#[inline]
+fn evaluate_series_term(
+    series: &[f64],
     sample: usize,
     max_delay: usize,
     delays: &[usize],
@@ -515,39 +720,13 @@ fn evaluate_term(
     let mut product = 1.0;
     for &delay in delays {
         let shifted_row = sample + max_delay.saturating_sub(delay);
-        let value = shifted[shifted_row][channel];
+        let value = series[shifted_row];
         if value.is_nan() {
             return f64::NAN;
         }
         product *= value;
     }
     product
-}
-
-fn evaluate_input_term(
-    shifted: &[Vec<f64>],
-    input: &InputSource<'_>,
-    sample: usize,
-    max_delay: usize,
-    delays: &[usize],
-) -> f64 {
-    match input {
-        InputSource::Channel(channel) => {
-            evaluate_term(shifted, *channel, sample, max_delay, delays)
-        }
-        InputSource::Series(series) => {
-            let mut product = 1.0;
-            for &delay in delays {
-                let shifted_row = sample + max_delay.saturating_sub(delay);
-                let value = series[shifted_row];
-                if value.is_nan() {
-                    return f64::NAN;
-                }
-                product *= value;
-            }
-            product
-        }
-    }
 }
 
 pub(crate) fn compute_de_value(

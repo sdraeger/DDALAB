@@ -140,18 +140,21 @@ impl PyramidBuilder {
     pub fn new(channels: usize, rows: u64) -> Self {
         assert!(channels > 0, "a pyramid needs at least one channel");
         let levels = (0..level_count(rows))
-            .map(|level| Level {
-                tile: Tile {
-                    level,
-                    index: 0,
-                    channels,
-                    buckets: 0,
-                    min: Vec::new(),
-                    max: Vec::new(),
-                },
-                open_min: vec![f32::INFINITY; channels],
-                open_max: vec![f32::NEG_INFINITY; channels],
-                open_children: 0,
+            .map(|level| {
+                let cap = TILE_BUCKETS.min(rows.div_ceil(bucket_size(level)) as usize) * channels;
+                Level {
+                    tile: Tile {
+                        level,
+                        index: 0,
+                        channels,
+                        buckets: 0,
+                        min: Vec::with_capacity(cap),
+                        max: Vec::with_capacity(cap),
+                    },
+                    open_min: vec![f32::INFINITY; channels],
+                    open_max: vec![f32::NEG_INFINITY; channels],
+                    open_children: 0,
+                }
             })
             .collect();
         PyramidBuilder {
@@ -202,35 +205,51 @@ impl PyramidBuilder {
             .collect()
     }
 
-    /// Ends the open bucket of level `l` and feeds it to the parent, which ends its own once it has `FANOUT` children or this was the last bucket.
+    /// Ends the open bucket of level `l` and feeds it to the parent without allocating temporary Vecs.
     fn close(&mut self, l: usize, done: &mut Vec<Tile>) {
         let n = self.channels;
         let b_size = bucket_size(l as u32);
-        let level = &mut self.levels[l];
-        let lo = mem::replace(&mut level.open_min, vec![f32::INFINITY; n]);
-        let hi = mem::replace(&mut level.open_max, vec![f32::NEG_INFINITY; n]);
-        level.open_children = 0;
-        level.tile.min.extend_from_slice(&lo);
-        level.tile.max.extend_from_slice(&hi);
-        level.tile.buckets += 1;
-        let bucket = level.tile.index * TILE_BUCKETS as u64 + level.tile.buckets as u64 - 1;
-        let last = bucket + 1 == self.rows.div_ceil(b_size);
-        if level.tile.buckets == TILE_BUCKETS {
-            let next = Tile {
-                index: level.tile.index + 1,
-                buckets: 0,
-                min: Vec::new(),
-                max: Vec::new(),
-                ..level.tile
+        let (bucket, last, parent_ready) = {
+            let (left, right) = self.levels.split_at_mut(l + 1);
+            let level = &mut left[l];
+            level.tile.min.extend_from_slice(&level.open_min);
+            level.tile.max.extend_from_slice(&level.open_max);
+            level.tile.buckets += 1;
+            let bucket = level.tile.index * TILE_BUCKETS as u64 + level.tile.buckets as u64 - 1;
+            let total_buckets = self.rows.div_ceil(b_size);
+            let last = bucket + 1 == total_buckets;
+            let parent_ready = if let Some(parent) = right.first_mut() {
+                fold(
+                    &mut parent.open_min,
+                    &mut parent.open_max,
+                    &level.open_min,
+                    &level.open_max,
+                );
+                parent.open_children += 1;
+                parent.open_children == FANOUT || last
+            } else {
+                false
             };
-            done.push(mem::replace(&mut level.tile, next));
-        }
-        if let Some(parent) = self.levels.get_mut(l + 1) {
-            fold(&mut parent.open_min, &mut parent.open_max, &lo, &hi);
-            parent.open_children += 1;
-            if parent.open_children == FANOUT || last {
-                self.close(l + 1, done);
+            level.open_min.fill(f32::INFINITY);
+            level.open_max.fill(f32::NEG_INFINITY);
+            level.open_children = 0;
+            if level.tile.buckets == TILE_BUCKETS {
+                let remaining = total_buckets.saturating_sub(bucket + 1) as usize;
+                let next_cap = TILE_BUCKETS.min(remaining) * n;
+                let next = Tile {
+                    index: level.tile.index + 1,
+                    buckets: 0,
+                    min: Vec::with_capacity(next_cap),
+                    max: Vec::with_capacity(next_cap),
+                    ..level.tile
+                };
+                done.push(mem::replace(&mut level.tile, next));
             }
+            (bucket, last, parent_ready)
+        };
+        let _ = (bucket, last);
+        if parent_ready {
+            self.close(l + 1, done);
         }
     }
 }

@@ -41,7 +41,7 @@ use variant_config::{
     resolve_ccd_temporal_lambda, resolve_cd_pairs, resolve_ct_groups, resolve_de_groups,
     resolve_sy_pairs, resolve_variant_selected_channels, VariantMode,
 };
-use window::PreparedWindow;
+use window::{ColumnDataset, PreparedWindow};
 
 pub(crate) const PARALLEL_BATCH_MIN_LEN: usize = 4;
 const CCD_NORMALIZED_EPSILON: f64 = 1e-12;
@@ -466,8 +466,29 @@ impl Runner {
             })
             .collect();
 
+        // Pre-transpose the full span needed by all windows (up to `dataset.rows`, since the last window
+        // can read up to `model.span()` rows even when `bounds.len == span - 1`).
+        let needed_rows = num_windows
+            .saturating_sub(1)
+            .saturating_mul(model.window_step)
+            .saturating_add(native_window_marker)
+            .min(dataset.rows.saturating_sub(bounds.start));
+        let column_dataset = (precomputed.is_none() || enabled_ccd_core || enabled_trccd).then(|| {
+            ColumnDataset::from_rows(
+                dataset.samples,
+                bounds.start,
+                needed_rows,
+                dataset.cols,
+                model.dm,
+            )
+        });
+
         let prepared_windows = if needs_all_windows {
-            let windows = prepare_analysis_windows(&dataset, &bounds, &model)?;
+            let col_ds = column_dataset.as_ref().expect("built when needs_all_windows");
+            let windows = (0..num_windows)
+                .into_par_iter()
+                .map(|window_idx| col_ds.prepare_window(window_idx * model.window_step, &model))
+                .collect::<Result<Vec<_>>>()?;
             Some(windows)
         } else {
             None
@@ -534,13 +555,19 @@ impl Runner {
         };
 
         // Windows are prepared and solved in parallel a chunk at a time to bound memory,
-        // then filled and reported in window order. A GPU chunk spans a full GPU batch.
+        // then filled and reported in window order. A GPU chunk spans a full GPU batch;
+        // on CPU, larger chunks amortize rayon barriers while keeping each window L2-hot.
         let min_chunk_len = if self.device.is_gpu() || is_precomputed {
             MAX_WINDOWS_PER_BATCH
         } else {
-            8
+            64
         };
-        let chunk_len = rayon::current_num_threads().max(min_chunk_len);
+        let chunk_len = (rayon::current_num_threads() * 4).max(min_chunk_len);
+        let cpu_fused_basic = matches!(basic_solver, BasicSolver::Cpu)
+            && !enabled_ccd_core
+            && prepared_windows.is_none();
+        let cpu_layout = cpu_fused_basic
+            .then(|| normal_equations::Layout::new(&basic_jobs, model.primary_terms.len()));
         // CCD and MVCCD are solved a chunk of windows at a time in parallel, like the basic jobs: with few pairs the
         // pairs alone leave most threads idle.
         let ccd_window = |prepared: &PreparedWindow| {
@@ -581,7 +608,7 @@ impl Runner {
                                 Some(shifts) => shifts,
                                 None => {
                                     default_shifts =
-                                        default_surrogate_shifts(prepared.shifted.len());
+                                        default_surrogate_shifts(prepared.shifted_rows);
                                     &default_shifts
                                 }
                             };
@@ -643,13 +670,30 @@ impl Runner {
                     let end = (*cursor + chunk_count).min(solutions.len());
                     solved_chunk = solutions[*cursor..end].to_vec();
                     *cursor = end;
+                } else if let Some(ref layout) = cpu_layout {
+                    let col_ds = column_dataset.as_ref().expect("built when not precomputed");
+                    solved_chunk = chunk
+                        .clone()
+                        .into_par_iter()
+                        .map(|window_idx| {
+                            let prepared =
+                                col_ds.prepare_window(window_idx * model.window_step, &model)?;
+                            Ok(normal_equations::solve_window_fast_cpu(
+                                &prepared,
+                                layout,
+                                &basic_jobs,
+                                &model,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
                 } else {
                     if prepared_windows.is_none() {
+                        let col_ds = column_dataset.as_ref().expect("built when not precomputed");
                         prepared_chunk = chunk
                             .clone()
                             .into_par_iter()
                             .map(|window_idx| {
-                                prepare_window_for_analysis(&dataset, &bounds, &model, window_idx)
+                                col_ds.prepare_window(window_idx * model.window_step, &model)
                             })
                             .collect::<Result<Vec<_>>>()?;
                     }
@@ -1048,11 +1092,7 @@ fn fill_result_column(
 }
 
 fn extract_shifted_channel_series(prepared: &PreparedWindow, channel: usize) -> Vec<f64> {
-    prepared
-        .shifted
-        .iter()
-        .map(|row| row[channel])
-        .collect::<Vec<_>>()
+    prepared.channel_shifted(channel).to_vec()
 }
 
 /// Whether every pair's conditioned model (its confounds and its source) is its target's full model, all candidates
@@ -1076,6 +1116,16 @@ fn solve_all_selected_ccd_values_with_full_model_reuse(
     candidate_channels: &[usize],
     model: &ModelSpec,
 ) -> Vec<(f64, f64, f64, f64)> {
+    if let Some(fast) = normal_equations::solve_all_selected_ccd_fast(
+        prepared,
+        ccd_pairs,
+        ccd_pair_conditioning_sets,
+        candidate_channels,
+        model,
+        CCD_NORMALIZED_EPSILON,
+    ) {
+        return fast;
+    }
     let mut targets = ccd_pairs.iter().map(|pair| pair[0]).collect::<Vec<_>>();
     targets.sort_unstable();
     targets.dedup();
@@ -1089,7 +1139,7 @@ fn solve_all_selected_ccd_values_with_full_model_reuse(
         let block = solve_channel_with_inputs(prepared, *target, &full_inputs, model);
         (*target, block)
     });
-    let mut full_blocks = vec![None; prepared.deriv.len()];
+    let mut full_blocks = vec![None; prepared.cols];
     for (target, block) in computed_blocks {
         full_blocks[target] = Some(block);
     }
@@ -1130,46 +1180,39 @@ pub(crate) fn analysis_window_count(bounds: &AnalysisBounds, model: &ModelSpec) 
     Ok(1 + (bounds.len - required_rows) / model.window_step)
 }
 
-pub(crate) fn prepare_analysis_windows(
-    dataset: &MatrixDataset<'_>,
-    bounds: &AnalysisBounds,
-    model: &ModelSpec,
-) -> Result<Vec<PreparedWindow>> {
-    (0..analysis_window_count(bounds, model)?)
-        .into_par_iter()
-        .map(|window_idx| prepare_window_for_analysis(dataset, bounds, model, window_idx))
-        .collect()
-}
-
+#[cfg(test)]
 fn prepare_window_for_analysis(
     dataset: &MatrixDataset<'_>,
     bounds: &AnalysisBounds,
     model: &ModelSpec,
     window_idx: usize,
 ) -> Result<PreparedWindow> {
-    let native_window_marker = model.span();
     let slice_start = bounds.start + window_idx * model.window_step;
-    let slice_end = slice_start + native_window_marker;
-    let padded_window = if slice_end <= dataset.rows {
-        None
-    } else {
-        let available = dataset.samples[slice_start..dataset.rows].to_vec();
-        // Each channel repeats its own last sample (the native binary repeated the
-        // last channel's sample in every channel).
-        let filler = available
-            .last()
-            .cloned()
-            .unwrap_or_else(|| vec![f64::NAN; dataset.cols]);
-        let mut padded = available;
-        while padded.len() < native_window_marker {
-            padded.push(filler.clone());
-        }
-        Some(padded)
-    };
-    let raw_window = padded_window
-        .as_deref()
-        .unwrap_or(&dataset.samples[slice_start..slice_end.min(dataset.rows)]);
-    PreparedWindow::from_raw(raw_window, model)
+    PreparedWindow::from_slice_padded(dataset.samples, slice_start, model.span(), dataset.cols, model)
+}
+
+pub(crate) fn prepare_analysis_windows(
+    dataset: &MatrixDataset<'_>,
+    bounds: &AnalysisBounds,
+    model: &ModelSpec,
+) -> Result<Vec<PreparedWindow>> {
+    let n_win = analysis_window_count(bounds, model)?;
+    let needed_rows = n_win
+        .saturating_sub(1)
+        .saturating_mul(model.window_step)
+        .saturating_add(model.span())
+        .min(dataset.rows.saturating_sub(bounds.start));
+    let col_ds = ColumnDataset::from_rows(
+        dataset.samples,
+        bounds.start,
+        needed_rows,
+        dataset.cols,
+        model.dm,
+    );
+    (0..n_win)
+        .into_par_iter()
+        .map(|window_idx| col_ds.prepare_window(window_idx * model.window_step, model))
+        .collect()
 }
 
 fn compute_ccd_pair_conditioning_sets(
@@ -1312,15 +1355,10 @@ fn auto_select_conditioning_channels_for_pair(
 
 fn channel_is_usable(prepared_windows: &[PreparedWindow], channel: usize) -> bool {
     prepared_windows.iter().any(|prepared| {
-        prepared
-            .shifted
-            .iter()
-            .any(|row| row.get(channel).copied().unwrap_or(f64::NAN).is_finite())
-            && prepared
-                .deriv
-                .get(channel)
-                .map(|values| values.iter().any(|value| value.is_finite()))
-                .unwrap_or(false)
+        channel < prepared.cols
+            && (prepared.channel_all_finite(channel)
+                || (prepared.channel_shifted(channel).iter().any(|v| v.is_finite())
+                    && prepared.channel_deriv(channel).iter().any(|v| v.is_finite())))
     })
 }
 

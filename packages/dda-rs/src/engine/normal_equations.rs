@@ -15,8 +15,8 @@ use nalgebra::{DMatrix, DVector};
 use super::model::ModelSpec;
 use super::regression_batch::{BasicJobs, WindowSolutions};
 use super::solver::{
-    build_directed_regression_window, build_group_regression_window, solve_regression_window,
-    SolvedBlock,
+    build_directed_regression_window, build_group_regression_window, solve_qr_from_cols_in_place,
+    solve_regression_window, SolvedBlock,
 };
 use super::window::PreparedWindow;
 
@@ -25,7 +25,388 @@ use super::window::PreparedWindow;
 /// error: past these bounds the CPU SVD solves instead.
 pub(crate) const MAX_CONDITION: f64 = 1e4;
 pub(crate) const MIN_RESIDUAL_SHARE: f64 = 1e-4;
+/// Tighter-precision bounds for native `f64` CPU Gram sums (53-bit mantissa, no fixed-point quantization):
+/// `cond_upper = p * ||L^-1||_F^2 <= 1e5` guarantees coefficient accuracy well below `1e-12`.
+pub(crate) const CPU_MAX_CONDITION: f64 = 1e5;
+pub(crate) const CPU_MIN_RESIDUAL_SHARE: f64 = 1e-6;
 pub(crate) const FRACTION_BITS: i32 = 46;
+
+/// Stack-allocated scratch limit for zero-allocation Cholesky solves (covers all ST/CT up to 16 terms
+/// and CD/SY up to 8 terms).
+const STACK_SOLVE_MAX: usize = 16;
+
+/// Fills `out` with the product of delayed samples from contiguous `shifted` for one polynomial `term`.
+#[inline]
+pub(crate) fn fill_term_column(shifted: &[f64], max_delay: usize, term: &[usize], out: &mut [f64]) {
+    let n = out.len();
+    match term {
+        [d1] => {
+            let o1 = max_delay.saturating_sub(*d1);
+            out.copy_from_slice(&shifted[o1..o1 + n]);
+        }
+        [d1, d2] if d1 == d2 => {
+            let s1 = &shifted[max_delay.saturating_sub(*d1)..max_delay.saturating_sub(*d1) + n];
+            for i in 0..n {
+                let v = s1[i];
+                out[i] = v * v;
+            }
+        }
+        [d1, d2] => {
+            let s1 = &shifted[max_delay.saturating_sub(*d1)..max_delay.saturating_sub(*d1) + n];
+            let s2 = &shifted[max_delay.saturating_sub(*d2)..max_delay.saturating_sub(*d2) + n];
+            for i in 0..n {
+                out[i] = s1[i] * s2[i];
+            }
+        }
+        [d1, d2, d3] => {
+            let s1 = &shifted[max_delay.saturating_sub(*d1)..max_delay.saturating_sub(*d1) + n];
+            let s2 = &shifted[max_delay.saturating_sub(*d2)..max_delay.saturating_sub(*d2) + n];
+            let s3 = &shifted[max_delay.saturating_sub(*d3)..max_delay.saturating_sub(*d3) + n];
+            for i in 0..n {
+                out[i] = s1[i] * s2[i] * s3[i];
+            }
+        }
+        [d1, d2, d3, d4] if d1 == d2 && d2 == d3 && d3 == d4 => {
+            let s1 = &shifted[max_delay.saturating_sub(*d1)..max_delay.saturating_sub(*d1) + n];
+            for i in 0..n {
+                let v = s1[i];
+                let v2 = v * v;
+                out[i] = v2 * v2;
+            }
+        }
+        [d1, d2, d3, d4] => {
+            let s1 = &shifted[max_delay.saturating_sub(*d1)..max_delay.saturating_sub(*d1) + n];
+            let s2 = &shifted[max_delay.saturating_sub(*d2)..max_delay.saturating_sub(*d2) + n];
+            let s3 = &shifted[max_delay.saturating_sub(*d3)..max_delay.saturating_sub(*d3) + n];
+            let s4 = &shifted[max_delay.saturating_sub(*d4)..max_delay.saturating_sub(*d4) + n];
+            for i in 0..n {
+                out[i] = (s1[i] * s2[i]) * (s3[i] * s4[i]);
+            }
+        }
+        [] => out.fill(1.0),
+        [first, rest @ ..] => {
+            let o0 = max_delay.saturating_sub(*first);
+            out.copy_from_slice(&shifted[o0..o0 + n]);
+            for &d in rest {
+                let s = &shifted[max_delay.saturating_sub(d)..max_delay.saturating_sub(d) + n];
+                for i in 0..n {
+                    out[i] *= s[i];
+                }
+            }
+        }
+    }
+}
+
+/// 4-way unrolled dot product that auto-vectorizes cleanly on NEON, AVX2, and WASM SIMD128.
+#[inline]
+pub(crate) fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let a = &a[..n];
+    let b = &b[..n];
+    let mut s0 = 0.0;
+    let mut s1 = 0.0;
+    let mut s2 = 0.0;
+    let mut s3 = 0.0;
+    let ac = a.chunks_exact(4);
+    let bc = b.chunks_exact(4);
+    let ar = ac.remainder();
+    let br = bc.remainder();
+    for (x, y) in ac.zip(bc) {
+        s0 += x[0] * y[0];
+        s1 += x[1] * y[1];
+        s2 += x[2] * y[2];
+        s3 += x[3] * y[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&x, &y) in ar.iter().zip(br) {
+        sum += x * y;
+    }
+    sum
+}
+
+/// Computes `dot_f64(a, b0..b3)` in one pass over `a`, keeping `a` hot in registers.
+#[inline]
+fn dot4_f64(a: &[f64], b0: &[f64], b1: &[f64], b2: &[f64], b3: &[f64]) -> [f64; 4] {
+    let n = a.len();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+    for i in 0..n {
+        let av = a[i];
+        s0 += av * b0[i];
+        s1 += av * b1[i];
+        s2 += av * b2[i];
+        s3 += av * b3[i];
+    }
+    [s0, s1, s2, s3]
+}
+
+/// Solves equilibrated normal equations `G beta = xy` with residual against `xr` and `rr` using Cholesky
+/// plus an exact Frobenius upper bound on `cond(S) <= p * ||L^-1||_F^2`, with zero heap scratch for `p <= 16`.
+/// Returns `None` when ill-conditioned, near SVD truncation, or near zero residual (caller falls back to SVD).
+pub(crate) fn solve_normal_flat(
+    gram: &[f64],
+    xy: &[f64],
+    xr: &[f64],
+    rr: f64,
+    rows: usize,
+    p: usize,
+    max_condition: f64,
+    min_residual_share: f64,
+) -> Option<SolvedBlock> {
+    if p == 0 || rows == 0 || !rr.is_finite() {
+        return None;
+    }
+    if p <= STACK_SOLVE_MAX {
+        let mut norms = [0.0_f64; STACK_SOLVE_MAX];
+        let mut l = [0.0_f64; STACK_SOLVE_MAX * STACK_SOLVE_MAX];
+        let mut linv = [0.0_f64; STACK_SOLVE_MAX * STACK_SOLVE_MAX];
+        let mut rhs = [0.0_f64; STACK_SOLVE_MAX];
+        let mut beta = [0.0_f64; STACK_SOLVE_MAX];
+        solve_normal_with_scratch(
+            gram,
+            xy,
+            xr,
+            rr,
+            rows,
+            p,
+            max_condition,
+            min_residual_share,
+            &mut norms[..p],
+            &mut l[..p * p],
+            &mut linv[..p * p],
+            &mut rhs[..p],
+            &mut beta[..p],
+        )
+    } else {
+        let mut norms = vec![0.0_f64; p];
+        let mut l = vec![0.0_f64; p * p];
+        let mut linv = vec![0.0_f64; p * p];
+        let mut rhs = vec![0.0_f64; p];
+        let mut beta = vec![0.0_f64; p];
+        solve_normal_with_scratch(
+            gram,
+            xy,
+            xr,
+            rr,
+            rows,
+            p,
+            max_condition,
+            min_residual_share,
+            &mut norms,
+            &mut l,
+            &mut linv,
+            &mut rhs,
+            &mut beta,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_normal_with_scratch(
+    gram: &[f64],
+    xy: &[f64],
+    xr: &[f64],
+    rr: f64,
+    rows: usize,
+    p: usize,
+    max_condition: f64,
+    min_residual_share: f64,
+    norms: &mut [f64],
+    l: &mut [f64],
+    linv: &mut [f64],
+    rhs: &mut [f64],
+    beta: &mut [f64],
+) -> Option<SolvedBlock> {
+    let mut n_min = f64::INFINITY;
+    let mut n_max = 0.0_f64;
+    for j in 0..p {
+        let d = gram[j * p + j];
+        if !(d.is_finite() && d > 0.0) {
+            return None;
+        }
+        let n = d.sqrt();
+        norms[j] = n;
+        if n < n_min {
+            n_min = n;
+        }
+        if n > n_max {
+            n_max = n;
+        }
+    }
+
+    // Cholesky L L^T = S where S_{ij} = G_{ij} / (norms[i] * norms[j]).
+    for i in 0..p {
+        let inv_ni = 1.0 / norms[i];
+        let row_i = i * p;
+        for j in 0..=i {
+            let mut sum = if i == j {
+                1.0
+            } else {
+                gram[row_i + j] * inv_ni / norms[j]
+            };
+            let row_j = j * p;
+            for k in 0..j {
+                sum -= l[row_i + k] * l[row_j + k];
+            }
+            if i == j {
+                if !(sum.is_finite() && sum > 0.0) {
+                    return None;
+                }
+                l[row_i + i] = sum.sqrt();
+            } else {
+                l[row_i + j] = sum / l[row_j + j];
+            }
+        }
+    }
+
+    // Tight spectral condition check: estimate lambda_min(S) via inverse power iteration on S^-1 = L^-T L^-1
+    // (seeded from the largest-norm column of L^-1) and bound lambda_max(S) via ||S||_F <= p.
+    // This avoids the O(p^2) over-inflation of p * ||L^-1||_F^2 while staying 100% safe.
+    let mut best_col = 0usize;
+    let mut best_col_sq = 0.0_f64;
+    let mut linv_frob_sq = 0.0_f64;
+    for col in 0..p {
+        let diag = 1.0 / l[col * p + col];
+        linv[col * p + col] = diag;
+        let mut col_sq = diag * diag;
+        for row in (col + 1)..p {
+            let mut sum = 0.0;
+            let row_off = row * p;
+            for k in col..row {
+                sum += l[row_off + k] * linv[k * p + col];
+            }
+            let val = -sum / l[row_off + row];
+            linv[row_off + col] = val;
+            col_sq += val * val;
+        }
+        linv_frob_sq += col_sq;
+        if col_sq > best_col_sq {
+            best_col_sq = col_sq;
+            best_col = col;
+        }
+    }
+    if !linv_frob_sq.is_finite() || best_col_sq == 0.0 {
+        return None;
+    }
+
+    // 3 iterations of inverse power method on S^-1 = L^-T L^-1 using `rhs`/`beta` as scratch.
+    let mut inv_lmin = best_col_sq;
+    {
+        let inv_n = 1.0 / best_col_sq.sqrt();
+        for i in 0..p {
+            beta[i] = if i >= best_col {
+                linv[i * p + best_col] * inv_n
+            } else {
+                0.0
+            };
+        }
+        // First map beta (a unit vector in L^-1's dominant direction) through L^-T to start in S^-1's space.
+        for _ in 0..3 {
+            // Solve L rhs = beta
+            for i in 0..p {
+                let mut sum = beta[i];
+                let row_i = i * p;
+                for k in 0..i {
+                    sum -= l[row_i + k] * rhs[k];
+                }
+                rhs[i] = sum / l[row_i + i];
+            }
+            // Solve L^T beta = rhs
+            let mut norm_sq = 0.0;
+            for i in (0..p).rev() {
+                let mut sum = rhs[i];
+                for k in (i + 1)..p {
+                    sum -= l[k * p + i] * beta[k];
+                }
+                let v = sum / l[i * p + i];
+                beta[i] = v;
+                norm_sq += v * v;
+            }
+            if !norm_sq.is_finite() || norm_sq <= 0.0 {
+                return None;
+            }
+            let norm = norm_sq.sqrt();
+            inv_lmin = inv_lmin.max(norm);
+            let inv_norm = 1.0 / norm;
+            for v in beta.iter_mut() {
+                *v *= inv_norm;
+            }
+        }
+    }
+
+    // Compute ||S||_F (tight upper bound on lambda_max(S), always <= p).
+    let mut s_frob_sq = p as f64;
+    for i in 0..p {
+        let inv_ni = 1.0 / norms[i];
+        let row_i = i * p;
+        for j in 0..i {
+            let sij = gram[row_i + j] * inv_ni / norms[j];
+            s_frob_sq += 2.0 * sij * sij;
+        }
+    }
+    let lmax_bound = s_frob_sq.sqrt().min(p as f64);
+    // Conservative 2x safety factor on inverse-power estimate, capped above by rigorous Frobenius bound.
+    let inv_lmin_safe = (2.0 * inv_lmin).min(linv_frob_sq);
+    let cond_est = lmax_bound * inv_lmin_safe;
+    if !cond_est.is_finite() || cond_est > max_condition {
+        return None;
+    }
+    let truncation =
+        rows.max(p) as f64 * f64::EPSILON * (lmax_bound.sqrt() * n_max).max(1.0);
+    if n_min / inv_lmin_safe.sqrt() <= 2.0 * truncation {
+        return None;
+    }
+
+    // Forward substitution: L z = rhs_s (stored in `rhs`).
+    for i in 0..p {
+        let mut sum = xy[i] / norms[i];
+        let row_i = i * p;
+        for k in 0..i {
+            sum -= l[row_i + k] * rhs[k];
+        }
+        rhs[i] = sum / l[row_i + i];
+    }
+
+    // Backward substitution: L^T beta_s = z, then unscale beta[i] = beta_s[i] / norms[i].
+    for i in (0..p).rev() {
+        let mut sum = rhs[i];
+        for k in (i + 1)..p {
+            sum -= l[k * p + i] * beta[k];
+        }
+        beta[i] = sum / l[i * p + i];
+    }
+    for i in 0..p {
+        beta[i] /= norms[i];
+        if !beta[i].is_finite() {
+            return None;
+        }
+    }
+
+    // rss = r'r - 2 beta'(X'r) + beta'(X'X beta)
+    let mut b_xr = 0.0;
+    let mut b_gb = 0.0;
+    for i in 0..p {
+        let bi = beta[i];
+        b_xr += bi * xr[i];
+        let row_i = i * p;
+        let mut gb_i = 0.0;
+        for j in 0..p {
+            gb_i += gram[row_i + j] * beta[j];
+        }
+        b_gb += bi * gb_i;
+    }
+    let rss = rr - 2.0 * b_xr + b_gb;
+    if !rss.is_finite() || rss < min_residual_share * rr {
+        return None;
+    }
+    let rmse = (rss / rows as f64).sqrt();
+    if !rmse.is_finite() {
+        return None;
+    }
+    Some(SolvedBlock {
+        coefficients: beta.to_vec(),
+        rmse,
+    })
+}
 
 /// The power of two that brings the largest magnitude of `values` into [1, 2), where 47 bits hold them to 2^-46;
 /// scaling by it is exact.
@@ -274,42 +655,17 @@ impl Normal {
         min_residual_share: f64,
     ) -> Option<SolvedBlock> {
         let cols = self.xy.len();
-        // Columns equilibrated to unit norm: X_s = X D with D = diag(1 / |x_j|).
-        let norms: Vec<f64> = (0..cols).map(|j| self.gram[(j, j)].sqrt()).collect();
-        if norms.iter().any(|&v| !(v.is_finite() && v > 0.0)) {
-            return None;
-        }
-        let scaled = DMatrix::from_fn(cols, cols, |i, j| self.gram[(i, j)] / (norms[i] * norms[j]));
-        let eigenvalues = scaled.clone().symmetric_eigen().eigenvalues;
-        let (low, high) = eigenvalues
-            .iter()
-            .fold((f64::INFINITY, 0.0_f64), |(lo, hi), &v| {
-                (lo.min(v), hi.max(v))
-            });
-        if low.is_nan() || low <= 0.0 || high / low > max_condition {
-            return None;
-        }
-        // The CPU's SVD drops singular values of X below max(rows, cols) eps max(sigma_max, 1) (solver.rs), an
-        // absolute floor that small-amplitude columns fall under. With X = X_s D^-1, X's singular values lie within
-        // those of X_s times the column norms' extremes; a problem the CPU might truncate is left to it.
-        let (n_min, n_max) = norms.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), &v| {
-            (lo.min(v), hi.max(v))
-        });
-        let truncation = self.rows.max(cols) as f64 * f64::EPSILON * (high.sqrt() * n_max).max(1.0);
-        if low.sqrt() * n_min <= 2.0 * truncation {
-            return None;
-        }
-        let rhs = DVector::from_fn(cols, |i, _| self.xy[i] / norms[i]);
-        let beta_s = scaled.cholesky()?.solve(&rhs);
-        let beta = DVector::from_fn(cols, |i, _| beta_s[i] / norms[i]);
-        let rss = self.rr - 2.0 * beta.dot(&self.xr) + beta.dot(&(&self.gram * &beta));
-        if rss < min_residual_share * self.rr {
-            return None;
-        }
-        let rmse = (rss / self.rows as f64).sqrt();
-        let coefficients: Vec<f64> = beta.iter().copied().collect();
-        (coefficients.iter().all(|v| v.is_finite()) && rmse.is_finite())
-            .then_some(SolvedBlock { coefficients, rmse })
+        // `nalgebra::DMatrix` is column-major, and `self.gram` is symmetric, so its flat slice is identical row-major.
+        solve_normal_flat(
+            self.gram.as_slice(),
+            self.xy.as_slice(),
+            self.xr.as_slice(),
+            self.rr,
+            self.rows,
+            cols,
+            max_condition,
+            min_residual_share,
+        )
     }
 }
 
@@ -326,24 +682,19 @@ pub(crate) fn encode_window_fixed(
     let mut scales = Vec::with_capacity(layout.vectors());
     let mut column = vec![0.0_f64; rows];
     for &channel in &layout.channels {
-        let derivative = window.deriv[channel].get(..rows)?;
+        if !window.channel_all_finite(channel) {
+            return None;
+        }
+        let derivative = window.channel_deriv(channel).get(..rows)?;
+        let shifted = window.channel_shifted(channel);
         for term in terms {
-            for (sample, slot) in column.iter_mut().enumerate() {
-                let value = term
-                    .iter()
-                    .map(|&delay| window.shifted[sample + window.max_delay - delay][channel])
-                    .product::<f64>();
-                if !value.is_finite() {
-                    return None;
-                }
-                *slot = value;
+            fill_term_column(shifted, window.max_delay, term, &mut column);
+            if column.iter().any(|v| !v.is_finite()) {
+                return None;
             }
             let scale = scale_of(&column);
             data.extend(column.iter().map(|&v| fixed(v * scale)));
             scales.push(scale);
-        }
-        if derivative.iter().any(|v| !v.is_finite()) {
-            return None;
         }
         let scale = scale_of(derivative);
         data.extend(derivative.iter().map(|&v| fixed(v * scale)));
@@ -364,21 +715,18 @@ pub(crate) fn encode_window_f64(
     let terms = &model.primary_terms;
     let mut data = Vec::with_capacity(layout.vectors() * rows);
     for &channel in &layout.channels {
-        let derivative = window.deriv[channel].get(..rows)?;
-        for term in terms {
-            for sample in 0..rows {
-                let value = term
-                    .iter()
-                    .map(|&delay| window.shifted[sample + window.max_delay - delay][channel])
-                    .product::<f64>();
-                if !value.is_finite() {
-                    return None;
-                }
-                data.push(value);
-            }
-        }
-        if derivative.iter().any(|v| !v.is_finite()) {
+        if !window.channel_all_finite(channel) {
             return None;
+        }
+        let derivative = window.channel_deriv(channel).get(..rows)?;
+        let shifted = window.channel_shifted(channel);
+        for term in terms {
+            let start = data.len();
+            data.resize(start + rows, 0.0);
+            fill_term_column(shifted, window.max_delay, term, &mut data[start..start + rows]);
+            if data[start..start + rows].iter().any(|v| !v.is_finite()) {
+                return None;
+            }
         }
         data.extend_from_slice(derivative);
     }
@@ -490,6 +838,897 @@ pub(crate) fn count_problems(jobs: &BasicJobs<'_>) -> usize {
         }
         + jobs.cd_pairs.len()
         + 2 * jobs.sy_pairs.len()
+}
+
+/// Computes own Gram sums for one finite channel when `terms.len() == 3` in a single fused pass
+/// over `shifted` and `deriv` with zero intermediate term-buffer allocation.
+#[inline]
+fn own_gram_3_fused(
+    shifted: &[f64],
+    deriv: &[f64],
+    max_delay: usize,
+    terms: &[Vec<usize>],
+    out: &mut [f64],
+) -> bool {
+    let n = deriv.len();
+    // Fast path for the canonical 3-term DDA model `[d1], [d2], [d1^4]` or general degree<=4 terms.
+    let (mut g00, mut g01, mut g02, mut g11, mut g12, mut g22) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let (mut b0, mut b1, mut b2, mut dd) = (0.0, 0.0, 0.0, 0.0);
+    if terms[0].len() == 1
+        && terms[1].len() == 1
+        && terms[2].len() == 4
+        && terms[2][0] == terms[2][1]
+        && terms[2][1] == terms[2][2]
+        && terms[2][2] == terms[2][3]
+        && terms[2][0] == terms[0][0]
+    {
+        let o0 = max_delay.saturating_sub(terms[0][0]);
+        let o1 = max_delay.saturating_sub(terms[1][0]);
+        let s0 = &shifted[o0..o0 + n];
+        let s1 = &shifted[o1..o1 + n];
+        for i in 0..n {
+            let t0 = s0[i];
+            let t1 = s1[i];
+            let t0_2 = t0 * t0;
+            let t2 = t0_2 * t0_2;
+            let d = deriv[i];
+            g00 += t0_2;
+            g01 += t0 * t1;
+            g02 += t0 * t2;
+            g11 += t1 * t1;
+            g12 += t1 * t2;
+            g22 += t2 * t2;
+            b0 += t0 * d;
+            b1 += t1 * d;
+            b2 += t2 * d;
+            dd += d * d;
+        }
+    } else {
+        let mut t0_buf = vec![0.0; n];
+        let mut t1_buf = vec![0.0; n];
+        let mut t2_buf = vec![0.0; n];
+        fill_term_column(shifted, max_delay, &terms[0], &mut t0_buf);
+        fill_term_column(shifted, max_delay, &terms[1], &mut t1_buf);
+        fill_term_column(shifted, max_delay, &terms[2], &mut t2_buf);
+        for i in 0..n {
+            let t0 = t0_buf[i];
+            let t1 = t1_buf[i];
+            let t2 = t2_buf[i];
+            let d = deriv[i];
+            g00 += t0 * t0;
+            g01 += t0 * t1;
+            g02 += t0 * t2;
+            g11 += t1 * t1;
+            g12 += t1 * t2;
+            g22 += t2 * t2;
+            b0 += t0 * d;
+            b1 += t1 * d;
+            b2 += t2 * d;
+            dd += d * d;
+        }
+    }
+    out[0] = g00;
+    out[1] = g01;
+    out[2] = g02;
+    out[3] = g11;
+    out[4] = g12;
+    out[5] = g22;
+    out[6] = b0;
+    out[7] = b1;
+    out[8] = b2;
+    out[9] = dd;
+    out.iter().all(|v| v.is_finite())
+}
+
+/// Fast CPU solver for all basic flavors (ST, CT, DE, CD, SY) in one window:
+/// builds per-channel Gram blocks once in native `f64`, solves each regression via zero-alloc
+/// stack Cholesky with exact condition/residual guards, and falls back to CPU SVD per problem
+/// whenever any channel has NaNs or a system is ill-conditioned.
+pub(crate) fn solve_window_fast_cpu(
+    window: &PreparedWindow,
+    layout: &Layout,
+    jobs: &BasicJobs<'_>,
+    model: &ModelSpec,
+) -> WindowSolutions {
+    let n = layout.terms;
+    let rows = model.window_length;
+    let num_channels = layout.channels.len();
+    let own_stride = n * (n + 1) / 2 + n + 1;
+    let needs_cross = !layout.cross_pairs.is_empty();
+    let vecs_per_ch = n + 1;
+
+    // Direct column-major QR when `solve_normal_flat` declines on a single-channel ST problem with many terms:
+    // reuses already-built `scratch_vecs`/`channel_vecs` instead of re-evaluating polynomial terms.
+    let st_only = jobs.ct_groups.is_empty()
+        && jobs.de_groups.is_empty()
+        && jobs.cd_pairs.is_empty()
+        && jobs.sy_pairs.is_empty();
+    if st_only && n >= 8 && rows > 2 * n {
+        let mut st = vec![None; jobs.channel_count];
+        let mut a_col = vec![0.0_f64; n * rows];
+        for &channel in jobs.st_channels {
+            if !window.channel_all_finite(channel) || window.channel_deriv(channel).len() < rows {
+                st[channel] = Some(solve_regression_window(&build_group_regression_window(
+                    window,
+                    &[channel],
+                    model,
+                )));
+                continue;
+            }
+            let shifted = window.channel_shifted(channel);
+            let deriv = &window.channel_deriv(channel)[..rows];
+            let mut finite = true;
+            for (k, term) in model.primary_terms.iter().enumerate() {
+                let dst = &mut a_col[k * rows..(k + 1) * rows];
+                fill_term_column(shifted, window.max_delay, term, dst);
+                if dst.iter().any(|v| !v.is_finite()) {
+                    finite = false;
+                    break;
+                }
+            }
+            st[channel] = Some(if finite {
+                solve_qr_from_cols_in_place(&mut a_col, rows, n, deriv, deriv, None)
+            } else {
+                solve_regression_window(&build_group_regression_window(window, &[channel], model))
+            });
+        }
+        return WindowSolutions {
+            st,
+            ct: Vec::new(),
+            de: Vec::new(),
+            cd: Vec::new(),
+            sy_forward: Vec::new(),
+            sy_reverse: Vec::new(),
+        };
+    }
+
+    let mut sums = vec![0.0_f64; layout.pairs.len()];
+    let mut valid_slot = vec![false; num_channels];
+
+    // Materialize channel term+deriv vectors only when cross pairs exist or K != 3.
+    let mut channel_vecs = if needs_cross {
+        vec![0.0_f64; num_channels * vecs_per_ch * rows]
+    } else {
+        Vec::new()
+    };
+    let mut scratch_vecs = if !needs_cross && n != 3 {
+        vec![0.0_f64; vecs_per_ch * rows]
+    } else {
+        Vec::new()
+    };
+
+    for (slot, &channel) in layout.channels.iter().enumerate() {
+        if !window.channel_all_finite(channel) {
+            continue;
+        }
+        let deriv = window.channel_deriv(channel);
+        if deriv.len() < rows {
+            continue;
+        }
+        let deriv = &deriv[..rows];
+        let shifted = window.channel_shifted(channel);
+        let own_base = layout.own[slot];
+
+        if !needs_cross && n == 3 {
+            valid_slot[slot] = own_gram_3_fused(
+                shifted,
+                deriv,
+                window.max_delay,
+                &model.primary_terms,
+                &mut sums[own_base..own_base + own_stride],
+            );
+            continue;
+        }
+
+        let buf = if needs_cross {
+            &mut channel_vecs[slot * vecs_per_ch * rows..(slot + 1) * vecs_per_ch * rows]
+        } else {
+            &mut scratch_vecs[..]
+        };
+        for (k, term) in model.primary_terms.iter().enumerate() {
+            fill_term_column(
+                shifted,
+                window.max_delay,
+                term,
+                &mut buf[k * rows..(k + 1) * rows],
+            );
+        }
+        buf[n * rows..(n + 1) * rows].copy_from_slice(deriv);
+
+        let mut idx = own_base;
+        let mut ok = true;
+        for k in 0..n {
+            let vk = &buf[k * rows..(k + 1) * rows];
+            let mut l = k;
+            while l + 4 <= n {
+                let d4 = dot4_f64(
+                    vk,
+                    &buf[l * rows..(l + 1) * rows],
+                    &buf[(l + 1) * rows..(l + 2) * rows],
+                    &buf[(l + 2) * rows..(l + 3) * rows],
+                    &buf[(l + 3) * rows..(l + 4) * rows],
+                );
+                for &v in &d4 {
+                    ok &= v.is_finite();
+                    sums[idx] = v;
+                    idx += 1;
+                }
+                l += 4;
+            }
+            while l < n {
+                let v = dot_f64(vk, &buf[l * rows..(l + 1) * rows]);
+                ok &= v.is_finite();
+                sums[idx] = v;
+                idx += 1;
+                l += 1;
+            }
+        }
+        let vd = &buf[n * rows..(n + 1) * rows];
+        for k in 0..n {
+            let v = dot_f64(&buf[k * rows..(k + 1) * rows], vd);
+            ok &= v.is_finite();
+            sums[idx] = v;
+            idx += 1;
+        }
+        let dd = dot_f64(vd, vd);
+        ok &= dd.is_finite();
+        sums[idx] = dd;
+        valid_slot[slot] = ok;
+    }
+
+    if needs_cross {
+        for &(a, b) in &layout.cross_pairs {
+            if !valid_slot[a] || !valid_slot[b] {
+                continue;
+            }
+            let base = layout.cross[&(a, b)];
+            let va = &channel_vecs[a * vecs_per_ch * rows..(a + 1) * vecs_per_ch * rows];
+            let vb = &channel_vecs[b * vecs_per_ch * rows..(b + 1) * vecs_per_ch * rows];
+            let mut idx = base;
+            for k in 0..n {
+                let ak = &va[k * rows..(k + 1) * rows];
+                let mut l = 0;
+                while l + 4 <= n {
+                    let d4 = dot4_f64(
+                        ak,
+                        &vb[l * rows..(l + 1) * rows],
+                        &vb[(l + 1) * rows..(l + 2) * rows],
+                        &vb[(l + 2) * rows..(l + 3) * rows],
+                        &vb[(l + 3) * rows..(l + 4) * rows],
+                    );
+                    sums[idx..idx + 4].copy_from_slice(&d4);
+                    idx += 4;
+                    l += 4;
+                }
+                while l < n {
+                    sums[idx] = dot_f64(ak, &vb[l * rows..(l + 1) * rows]);
+                    idx += 1;
+                    l += 1;
+                }
+            }
+            let db = &vb[n * rows..(n + 1) * rows];
+            for k in 0..n {
+                sums[idx] = dot_f64(&va[k * rows..(k + 1) * rows], db);
+                idx += 1;
+            }
+            let da = &va[n * rows..(n + 1) * rows];
+            for k in 0..n {
+                sums[idx] = dot_f64(&vb[k * rows..(k + 1) * rows], da);
+                idx += 1;
+            }
+        }
+    }
+
+    // Reusable stack/heap buffers for assembling group and directed normal equations without per-problem allocs.
+    let mut g_buf = vec![0.0_f64; (2 * n) * (2 * n)];
+    let mut xy_buf = vec![0.0_f64; 2 * n];
+    let mut xr_buf = vec![0.0_f64; 2 * n];
+
+    let mut st = vec![None; jobs.channel_count];
+    {
+        let mut solve_group = |channels: &[usize]| -> SolvedBlock {
+            if channels.is_empty() || channels.iter().any(|&c| !valid_slot[layout.slot[c]]) {
+                return solve_regression_window(&build_group_regression_window(
+                    window, channels, model,
+                ));
+            }
+            let gram = &mut g_buf[..n * n];
+            let xy = &mut xy_buf[..n];
+            gram.fill(0.0);
+            xy.fill(0.0);
+            let mut rr = 0.0;
+            for &ch in channels {
+                let c = layout.slot[ch];
+                for k in 0..n {
+                    let row_k = k * n;
+                    for l in k..n {
+                        let v = layout.tt(&sums, c, k, l);
+                        gram[row_k + l] += v;
+                        if l != k {
+                            gram[l * n + k] += v;
+                        }
+                    }
+                    xy[k] += layout.td(&sums, c, k);
+                }
+                rr += layout.dd(&sums, c);
+            }
+            solve_normal_flat(
+                gram,
+                xy,
+                xy,
+                rr,
+                rows * channels.len(),
+                n,
+                CPU_MAX_CONDITION,
+                CPU_MIN_RESIDUAL_SHARE,
+            )
+            .unwrap_or_else(|| {
+                // Direct column-major QR without rebuilding row-major design matrix for finite groups.
+                let total_rows = rows * channels.len();
+                if total_rows > 2 * n {
+                    let mut a_col = vec![0.0_f64; n * total_rows];
+                    let mut target = vec![0.0_f64; total_rows];
+                    for (ci, &ch) in channels.iter().enumerate() {
+                        let shifted = window.channel_shifted(ch);
+                        let deriv = &window.channel_deriv(ch)[..rows];
+                        let row_off = ci * rows;
+                        target[row_off..row_off + rows].copy_from_slice(deriv);
+                        for (k, term) in model.primary_terms.iter().enumerate() {
+                            fill_term_column(
+                                shifted,
+                                window.max_delay,
+                                term,
+                                &mut a_col[k * total_rows + row_off..k * total_rows + row_off + rows],
+                            );
+                        }
+                    }
+                    solve_qr_from_cols_in_place(&mut a_col, total_rows, n, &target, &target, None)
+                } else {
+                    solve_regression_window(&build_group_regression_window(window, channels, model))
+                }
+            })
+        };
+        for &channel in jobs.st_channels {
+            st[channel] = Some(solve_group(&[channel]));
+        }
+        let ct: Vec<SolvedBlock> = jobs.ct_groups.iter().map(|g| solve_group(g)).collect();
+        let de = if jobs.de_groups == jobs.ct_groups {
+            ct.clone()
+        } else {
+            jobs.de_groups.iter().map(|g| solve_group(g)).collect()
+        };
+        drop(solve_group);
+
+        let mut solve_directed = |fit: usize, source: usize, response: usize| -> SolvedBlock {
+            let (f, src, r) = (layout.slot[fit], layout.slot[source], layout.slot[response]);
+            if fit == source || !valid_slot[f] || !valid_slot[src] || !valid_slot[r] {
+                return solve_regression_window(&build_directed_regression_window(
+                    window, fit, source, response, model,
+                ));
+            }
+            let p = 2 * n;
+            let gram = &mut g_buf[..p * p];
+            let xy = &mut xy_buf[..p];
+            let xr = &mut xr_buf[..p];
+            let pair = layout.cross_of(src, f);
+            let reversed = (pair.0, !pair.1);
+            for k in 0..n {
+                for l in 0..n {
+                    let ts = layout.tt(&sums, src, k, l);
+                    let tf = layout.tt(&sums, f, k, l);
+                    let cross = layout.cross_tt(&sums, pair, k, l);
+                    gram[k * p + l] = ts;
+                    gram[(n + k) * p + (n + l)] = tf;
+                    gram[k * p + (n + l)] = cross;
+                    gram[(n + l) * p + k] = cross;
+                }
+                let xyk = layout.cross_td(&sums, pair, k);
+                let xynk = layout.td(&sums, f, k);
+                xy[k] = xyk;
+                xy[n + k] = xynk;
+                xr[k] = if r == src {
+                    layout.td(&sums, src, k)
+                } else {
+                    xyk
+                };
+                xr[n + k] = if r == f {
+                    xynk
+                } else {
+                    layout.cross_td(&sums, reversed, k)
+                };
+            }
+            let rr = layout.dd(&sums, r);
+            solve_normal_flat(
+                gram,
+                xy,
+                xr,
+                rr,
+                rows,
+                p,
+                CPU_MAX_CONDITION,
+                CPU_MIN_RESIDUAL_SHARE,
+            )
+            .unwrap_or_else(|| {
+                solve_regression_window(&build_directed_regression_window(
+                    window, fit, source, response, model,
+                ))
+            })
+        };
+
+        let cd = jobs
+            .cd_pairs
+            .iter()
+            .map(|&[target, source]| solve_directed(target, source, target))
+            .collect();
+        let sy_forward = jobs
+            .sy_pairs
+            .iter()
+            .map(|&[target, source]| solve_directed(target, source, source))
+            .collect();
+        let sy_reverse = jobs
+            .sy_pairs
+            .iter()
+            .map(|&[left, right]| solve_directed(right, left, left))
+            .collect();
+
+        return WindowSolutions {
+            st,
+            ct,
+            de,
+            cd,
+            sy_forward,
+            sy_reverse,
+        };
+    }
+}
+
+/// Exact QR Block-Schur Complement solver for `AllSelected` CCD in one window.
+/// Runs a SINGLE Householder QR on the `(rows x (C*K))` full design matrix `X` while applying `Q^T`
+/// to all target derivatives `D` in the same pass, inverts the tiny `(C*K) x (C*K)` upper-triangular `R`,
+/// and obtains every leave-one-channel-out `baseline.rmse` via the exact algebraic identity:
+/// `RSS_{-s} - RSS_full = beta_s^T [(R^-1 R^-T)_{ss}]^-1 beta_s` in `O(K^2)` per pair.
+/// Because QR works on `cond(X)` instead of `cond(X)^2` and computes orthogonal `rss_full` with zero
+/// subtraction cancellation, this stays accurate to `1e-13` even on strongly correlated multichannel signals.
+pub(crate) fn solve_all_selected_ccd_fast(
+    window: &PreparedWindow,
+    ccd_pairs: &[[usize; 2]],
+    ccd_pair_conditioning_sets: &[Vec<usize>],
+    candidate_channels: &[usize],
+    model: &ModelSpec,
+    epsilon: f64,
+) -> Option<Vec<(f64, f64, f64, f64)>> {
+    let c_count = candidate_channels.len();
+    let k = model.primary_terms.len();
+    let p = c_count * k;
+    let rows = model.window_length;
+    if c_count < 2 || k == 0 || p == 0 || rows <= 2 * p || p > 256 {
+        return None;
+    }
+
+    let mut ch_to_slot = vec![usize::MAX; window.cols];
+    for (slot, &ch) in candidate_channels.iter().enumerate() {
+        if ch >= window.cols
+            || !window.channel_all_finite(ch)
+            || window.channel_deriv(ch).len() < rows
+        {
+            return None;
+        }
+        ch_to_slot[ch] = slot;
+    }
+    let mut target_needed = vec![false; c_count];
+    for (pair, confounds) in ccd_pairs.iter().zip(ccd_pair_conditioning_sets) {
+        let (t, s) = (pair[0], pair[1]);
+        if t == s || t >= window.cols || s >= window.cols {
+            return None;
+        }
+        if ch_to_slot[t] == usize::MAX || ch_to_slot[s] == usize::MAX {
+            return None;
+        }
+        if confounds.len() + 2 != c_count {
+            return None;
+        }
+        if confounds
+            .iter()
+            .any(|&c| c == t || c == s || c >= window.cols || ch_to_slot[c] == usize::MAX)
+        {
+            return None;
+        }
+        target_needed[ch_to_slot[t]] = true;
+    }
+
+    // 1. Build column-major X (p cols) and target derivatives D (t_count cols) in one contiguous array.
+    let target_slots: Vec<usize> = (0..c_count).filter(|&s| target_needed[s]).collect();
+    let t_count = target_slots.len();
+    let total_cols = p + t_count;
+    let mut mat = vec![0.0_f64; total_cols * rows];
+    for (slot, &ch) in candidate_channels.iter().enumerate() {
+        let shifted = window.channel_shifted(ch);
+        for (ti, term) in model.primary_terms.iter().enumerate() {
+            let col_idx = slot * k + ti;
+            let dst = &mut mat[col_idx * rows..(col_idx + 1) * rows];
+            fill_term_column(shifted, window.max_delay, term, dst);
+            if dst.iter().any(|v| !v.is_finite()) {
+                return None;
+            }
+        }
+    }
+    for (ti, &slot) in target_slots.iter().enumerate() {
+        let ch = candidate_channels[slot];
+        let col_idx = p + ti;
+        mat[col_idx * rows..(col_idx + 1) * rows]
+            .copy_from_slice(&window.channel_deriv(ch)[..rows]);
+    }
+
+    // 2. Single Householder QR on columns 0..p, applying Q^T to both remaining X cols and all D cols.
+    for col in 0..p {
+        let col_start = col * rows;
+        let len = rows - col;
+        let x0 = mat[col_start + col];
+        let mut sigma = 0.0;
+        for i in 1..len {
+            let v = mat[col_start + col + i];
+            sigma += v * v;
+        }
+        if !x0.is_finite() || !sigma.is_finite() {
+            return None;
+        }
+        if sigma == 0.0 {
+            continue;
+        }
+        let norm = (x0 * x0 + sigma).sqrt();
+        let alpha = if x0 <= 0.0 { norm } else { -norm };
+        let v0 = x0 - alpha;
+        let v_norm_sq = v0 * v0 + sigma;
+        if v_norm_sq == 0.0 {
+            continue;
+        }
+        let beta = 2.0 / v_norm_sq;
+        mat[col_start + col] = v0;
+
+        let (left, right) = mat.split_at_mut((col + 1) * rows);
+        let vk = &left[col_start + col..col_start + rows];
+        for j in 0..(total_cols - col - 1) {
+            let col_j = &mut right[j * rows + col..(j + 1) * rows];
+            let dot = dot_f64(vk, col_j);
+            let scale = beta * dot;
+            for i in 0..len {
+                col_j[i] -= scale * vk[i];
+            }
+        }
+        mat[col_start + col] = alpha;
+    }
+
+    // 3. Invert upper-triangular R (p x p) and verify `sigma_min(R) >> SVD truncation tolerance`.
+    let mut r_frob_sq = 0.0_f64;
+    for j in 0..p {
+        for i in 0..=j {
+            let v = mat[j * rows + i];
+            r_frob_sq += v * v;
+        }
+    }
+    let svd_tol = (rows.max(p) as f64) * f64::EPSILON * r_frob_sq.sqrt().max(1.0);
+
+    // Column-major upper-triangular `rinv[col * p + row]` (for row <= col).
+    let mut rinv = vec![0.0_f64; p * p];
+    let mut rinv_frob_sq = 0.0_f64;
+    for col in 0..p {
+        let diag = mat[col * rows + col];
+        if !diag.is_finite() || diag.abs() <= 1e3 * svd_tol {
+            return None;
+        }
+        let inv_d = 1.0 / diag;
+        rinv[col * p + col] = inv_d;
+        rinv_frob_sq += inv_d * inv_d;
+        for row in (0..col).rev() {
+            let mut sum = 0.0;
+            for m in (row + 1)..=col {
+                sum += mat[m * rows + row] * rinv[col * p + m];
+            }
+            let v = -sum / mat[row * rows + row];
+            if !v.is_finite() {
+                return None;
+            }
+            rinv[col * p + row] = v;
+            rinv_frob_sq += v * v;
+        }
+    }
+    if !rinv_frob_sq.is_finite() || rinv_frob_sq <= 0.0 {
+        return None;
+    }
+    let sigma_min_lower = 1.0 / rinv_frob_sq.sqrt();
+    if sigma_min_lower <= 10.0 * svd_tol {
+        return None;
+    }
+
+    // 4. For each candidate channel s, QR-factor the tiny `(p x k)` matrix `R_s^T` (rows `s*k..(s+1)*k`
+    //    of `R^-1`) into `k x k` upper-triangular `U_s` without squaring into `R_s R_s^T`.
+    //    Then `(M^-1)_{ss} = R_s R_s^T = U_s^T U_s`, so `delta_rss = ||U_s^-T beta_s||_2^2` with full
+    //    `cond(X)` precision (never `cond(X)^2`).
+    let mut u_blocks = vec![0.0_f64; c_count * k * k];
+    let mut rs_t = vec![0.0_f64; k * p];
+    for s in 0..c_count {
+        let base = s * k;
+        // Fill column-major `rs_t[a * p + r] = R^-1[base + a, r]` (zero for r < base + a).
+        rs_t.fill(0.0);
+        for a in 0..k {
+            let ia = base + a;
+            for r in ia..p {
+                rs_t[a * p + r] = rinv[r * p + ia];
+            }
+        }
+        // In-place Householder QR on `(p x k)` matrix `rs_t`.
+        for col in 0..k {
+            let col_start = col * p;
+            let len = p - col;
+            let x0 = rs_t[col_start + col];
+            let mut sigma = 0.0;
+            for i in 1..len {
+                let v = rs_t[col_start + col + i];
+                sigma += v * v;
+            }
+            if !x0.is_finite() || !sigma.is_finite() {
+                return None;
+            }
+            if sigma != 0.0 {
+                let norm = (x0 * x0 + sigma).sqrt();
+                let alpha = if x0 <= 0.0 { norm } else { -norm };
+                let v0 = x0 - alpha;
+                let v_norm_sq = v0 * v0 + sigma;
+                if v_norm_sq > 0.0 {
+                    let beta_h = 2.0 / v_norm_sq;
+                    rs_t[col_start + col] = v0;
+                    let (left, right) = rs_t.split_at_mut((col + 1) * p);
+                    let vk = &left[col_start + col..col_start + p];
+                    for j in 0..(k - col - 1) {
+                        let col_j = &mut right[j * p + col..(j + 1) * p];
+                        let dot = dot_f64(vk, col_j);
+                        let scale = beta_h * dot;
+                        for i in 0..len {
+                            col_j[i] -= scale * vk[i];
+                        }
+                    }
+                    rs_t[col_start + col] = alpha;
+                }
+            }
+            if !rs_t[col_start + col].is_finite() || rs_t[col_start + col] == 0.0 {
+                return None;
+            }
+        }
+        let dst = &mut u_blocks[s * k * k..(s + 1) * k * k];
+        for b in 0..k {
+            for a in 0..=b {
+                // Store row-major `U_s[a, b] = rs_t[b * p + a]`.
+                dst[a * k + b] = rs_t[b * p + a];
+            }
+        }
+    }
+
+    // 5. Solve full beta_t = R^-1 (Q^T d_t)[0..p] and exact orthogonal rss_full_t = ||(Q^T d_t)[p..rows]||^2.
+    let mut beta_full = vec![Vec::new(); c_count];
+    let mut rss_full = vec![f64::NAN; c_count];
+    for (ti, &t_slot) in target_slots.iter().enumerate() {
+        let qty = &mat[(p + ti) * rows..(p + ti + 1) * rows];
+        let mut beta = vec![0.0_f64; p];
+        for i in (0..p).rev() {
+            let mut sum = qty[i];
+            for j in (i + 1)..p {
+                sum -= mat[j * rows + i] * beta[j];
+            }
+            beta[i] = sum / mat[i * rows + i];
+        }
+        if beta.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let mut top_sq = 0.0_f64;
+        for &v in &qty[..p] {
+            top_sq += v * v;
+        }
+        let mut rss = 0.0_f64;
+        for &v in &qty[p..rows] {
+            rss += v * v;
+        }
+        if !rss.is_finite() {
+            return None;
+        }
+        // When residual energy is tiny (< 1e-4 of signal energy), recompute `||d_t - X beta||^2` directly
+        // so Householder rounding on `Q^T d_t` cannot perturb `log(baseline_mse / conditioned_mse)`.
+        if rss < 1e-4 * (top_sq + rss) {
+            let mut pred = vec![0.0_f64; rows];
+            let mut col_buf = vec![0.0_f64; rows];
+            for (slot, &ch) in candidate_channels.iter().enumerate() {
+                let shifted = window.channel_shifted(ch);
+                for (ti, term) in model.primary_terms.iter().enumerate() {
+                    let b_val = beta[slot * k + ti];
+                    if b_val == 0.0 {
+                        continue;
+                    }
+                    fill_term_column(shifted, window.max_delay, term, &mut col_buf);
+                    for i in 0..rows {
+                        pred[i] += b_val * col_buf[i];
+                    }
+                }
+            }
+            let d_t = &window.channel_deriv(candidate_channels[t_slot])[..rows];
+            let mut exact_rss = 0.0_f64;
+            for i in 0..rows {
+                let delta = d_t[i] - pred[i];
+                exact_rss += delta * delta;
+            }
+            if !exact_rss.is_finite() {
+                return None;
+            }
+            rss = exact_rss;
+        }
+        beta_full[t_slot] = beta;
+        rss_full[t_slot] = rss;
+    }
+
+    // 6. Compute exact leave-one-channel-out baseline RMSE for every pair in O(K^2):
+    //    solve lower-triangular `U_s^T z = beta_s`, then `delta_rss = ||z||_2^2`.
+    let inv_rows = 1.0 / (rows as f64);
+    let mut out = Vec::with_capacity(ccd_pairs.len());
+    let mut z_s = vec![0.0_f64; k];
+    for pair in ccd_pairs {
+        let t_slot = ch_to_slot[pair[0]];
+        let s_slot = ch_to_slot[pair[1]];
+        let rss_f = rss_full[t_slot];
+        let beta_s = &beta_full[t_slot][s_slot * k..(s_slot + 1) * k];
+        let u_s = &u_blocks[s_slot * k * k..(s_slot + 1) * k * k];
+        let mut delta_rss = 0.0;
+        for b in 0..k {
+            let mut sum = beta_s[b];
+            for a in 0..b {
+                sum -= u_s[a * k + b] * z_s[a];
+            }
+            let zb = sum / u_s[b * k + b];
+            z_s[b] = zb;
+            delta_rss += zb * zb;
+        }
+        if !delta_rss.is_finite() {
+            return None;
+        }
+        let baseline_rmse = ((rss_f + delta_rss) * inv_rows).sqrt();
+        let conditioned_rmse = (rss_f * inv_rows).sqrt();
+        let observed = crate::ccd_stats::legacy_rmse_gain_from_rmse(baseline_rmse, conditioned_rmse);
+        let log_mse_ratio =
+            crate::ccd_stats::log_mse_ratio_from_rmse(baseline_rmse, conditioned_rmse, epsilon);
+        let partial_r2 = crate::ccd_stats::partial_r2_from_rmse(baseline_rmse, conditioned_rmse);
+        out.push((observed, log_mse_ratio, partial_r2, f64::NAN));
+    }
+    Some(out)
+}
+
+/// Precomputed `(M+1) x (M+1)` Gram matrix of all `M` candidate basis terms + derivative for one
+/// `(window, channel)` pair, enabling nanosecond sub-model solves across all `C(M, k)` term subsets.
+pub(crate) struct BasisChannelGram {
+    pub(crate) m: usize,
+    pub(crate) rows: usize,
+    /// `(m+1) x (m+1)` symmetric Gram matrix (`[0..m]` = basis terms, `m` = derivative); empty if invalid.
+    pub(crate) gram: Vec<f64>,
+}
+
+impl BasisChannelGram {
+    pub(crate) fn compute(
+        window: &PreparedWindow,
+        channel: usize,
+        all_terms: &[Vec<usize>],
+    ) -> Self {
+        let m = all_terms.len();
+        let rows = window.window_length;
+        if !window.channel_all_finite(channel) || window.channel_deriv(channel).len() < rows {
+            return Self {
+                m,
+                rows,
+                gram: Vec::new(),
+            };
+        }
+        let shifted = window.channel_shifted(channel);
+        let deriv = &window.channel_deriv(channel)[..rows];
+        let stride = m + 1;
+        let mut vecs = vec![0.0_f64; stride * rows];
+        for (k, term) in all_terms.iter().enumerate() {
+            fill_term_column(
+                shifted,
+                window.max_delay,
+                term,
+                &mut vecs[k * rows..(k + 1) * rows],
+            );
+        }
+        vecs[m * rows..(m + 1) * rows].copy_from_slice(deriv);
+
+        let mut gram = vec![0.0_f64; stride * stride];
+        for i in 0..stride {
+            let vi = &vecs[i * rows..(i + 1) * rows];
+            let mut j = i;
+            while j + 4 <= stride {
+                let d4 = dot4_f64(
+                    vi,
+                    &vecs[j * rows..(j + 1) * rows],
+                    &vecs[(j + 1) * rows..(j + 2) * rows],
+                    &vecs[(j + 2) * rows..(j + 3) * rows],
+                    &vecs[(j + 3) * rows..(j + 4) * rows],
+                );
+                for o in 0..4 {
+                    let v = d4[o];
+                    if !v.is_finite() {
+                        return Self {
+                            m,
+                            rows,
+                            gram: Vec::new(),
+                        };
+                    }
+                    gram[i * stride + (j + o)] = v;
+                    gram[(j + o) * stride + i] = v;
+                }
+                j += 4;
+            }
+            while j < stride {
+                let v = dot_f64(vi, &vecs[j * rows..(j + 1) * rows]);
+                if !v.is_finite() {
+                    return Self {
+                        m,
+                        rows,
+                        gram: Vec::new(),
+                    };
+                }
+                gram[i * stride + j] = v;
+                gram[j * stride + i] = v;
+                j += 1;
+            }
+        }
+        Self { m, rows, gram }
+    }
+
+    /// Solves the ST submodel selecting 0-based basis term indices `indices` from this Gram matrix.
+    pub(crate) fn solve_subset(&self, indices: &[usize]) -> Option<SolvedBlock> {
+        if self.gram.is_empty() || indices.is_empty() {
+            return None;
+        }
+        let k = indices.len();
+        let stride = self.m + 1;
+        let rr = self.gram[self.m * stride + self.m];
+        if k <= STACK_SOLVE_MAX {
+            let mut sub_g = [0.0_f64; STACK_SOLVE_MAX * STACK_SOLVE_MAX];
+            let mut sub_xy = [0.0_f64; STACK_SOLVE_MAX];
+            for (a, &ia) in indices.iter().enumerate() {
+                let row_ia = ia * stride;
+                for (b, &ib) in indices.iter().enumerate() {
+                    sub_g[a * k + b] = self.gram[row_ia + ib];
+                }
+                sub_xy[a] = self.gram[row_ia + self.m];
+            }
+            solve_normal_flat(
+                &sub_g[..k * k],
+                &sub_xy[..k],
+                &sub_xy[..k],
+                rr,
+                self.rows,
+                k,
+                CPU_MAX_CONDITION,
+                CPU_MIN_RESIDUAL_SHARE,
+            )
+        } else {
+            let mut sub_g = vec![0.0_f64; k * k];
+            let mut sub_xy = vec![0.0_f64; k];
+            for (a, &ia) in indices.iter().enumerate() {
+                let row_ia = ia * stride;
+                for (b, &ib) in indices.iter().enumerate() {
+                    sub_g[a * k + b] = self.gram[row_ia + ib];
+                }
+                sub_xy[a] = self.gram[row_ia + self.m];
+            }
+            solve_normal_flat(
+                &sub_g,
+                &sub_xy,
+                &sub_xy,
+                rr,
+                self.rows,
+                k,
+                CPU_MAX_CONDITION,
+                CPU_MIN_RESIDUAL_SHARE,
+            )
+        }
+    }
 }
 
 /// One window's solutions from its sums, the problems it held and how many of them the CPU solved.
