@@ -470,6 +470,18 @@
 }
 
 @media (width < 768px) {
+  .bar {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: calc(var(--hit) + 10px);
+    padding: 4px var(--space-2);
+    row-gap: var(--space-1);
+  }
+
+  .dockGrip {
+    display: none;
+  }
+
   .gutter,
   .plot {
     height: clamp(80px, calc(var(--rows) * var(--hit)), 50dvh);

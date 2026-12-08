@@ -5,7 +5,6 @@
 // A DDA run gets a pool of workers of its own, which end with it: a trap or a failed worker fails the run.
 import type { ResultTile } from "../render/resultPyramid";
 import { compileWasm } from "./compileWasm";
-import wasmUrl from "./ddalab.wasm?url";
 import type { Filter } from "./filter";
 import type { FolderFile, KeptRecord } from "./imports";
 import type {
@@ -266,7 +265,7 @@ function getSharedWasm(): Promise<WebAssembly.Module | undefined> {
   if (!sharedWasm) {
     sharedWasm =
       typeof fetch === "function" && typeof WebAssembly?.compile === "function"
-        ? compileWasm(wasmUrl).catch(() => undefined)
+        ? compileWasm(new URL("./ddalab.wasm", import.meta.url).href).catch(() => undefined)
         : Promise.resolve(undefined);
   }
   return sharedWasm;

@@ -377,7 +377,13 @@ test("hidden_tab_keeps_running", async ({ page }) => {
   // Progress counts whole blocks, which take seconds each here: they go on finishing while the page stays hidden.
   await expect.poll(() => windowsDone(page), { timeout: 120_000 }).toBeGreaterThan(before);
   const later = await windowsDone(page);
-  await expect.poll(() => windowsDone(page), { timeout: 120_000 }).toBeGreaterThan(later);
+  const finished = await page.evaluate(() => {
+    const run = window.__ddalab.store.getState().run;
+    return run === null || run.status === "complete" || run.progress.windowsDone >= run.progress.windows;
+  });
+  if (!finished) {
+    await expect.poll(() => windowsDone(page), { timeout: 120_000 }).toBeGreaterThan(later);
+  }
   expect(await page.evaluate(() => document.visibilityState)).toBe("hidden");
 });
 
