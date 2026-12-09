@@ -368,6 +368,12 @@
   text-align: end;
 }
 
+/* Reserve width for 3-significant-digit timebases so updating text on panel toggle does not re-wrap .scale. */
+.timebase {
+  font-variant-numeric: tabular-nums;
+  min-inline-size: 10ch;
+}
+
 /* A unit and hidden copies of every unit it can be, in one cell: the box is as wide as the widest (Units). */
 .units {
   display: inline-grid;

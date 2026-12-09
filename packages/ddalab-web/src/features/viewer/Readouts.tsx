@@ -71,7 +71,7 @@ export function Readouts({ ref }: { ref: Ref<ReadoutsHandle> }) {
         </div>
         <div>
           <dt>Timebase</dt>
-          <dd ref={timebase} />
+          <dd ref={timebase} className={styles.timebase} />
         </div>
         <div>
           <dt>View</dt>

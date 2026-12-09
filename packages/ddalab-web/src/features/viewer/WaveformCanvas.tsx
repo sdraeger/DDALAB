@@ -265,6 +265,11 @@ export function WaveformCanvas({ recordingId }: { recordingId: string }) {
     };
 
     const stopResize = observeDevicePixels(plotEl, (next) => {
+      // Update readouts before sizing canvases so a wrapping timebase or time bar settles plot height first.
+      readouts.current?.update(useStore.getState().view, next.cssW);
+      const settledH = plotEl.getBoundingClientRect().height;
+      if (Math.abs(settledH - next.cssH) > 0.5) return;
+      if (size.W === next.W && size.H === next.H && size.dpr === next.dpr) return;
       size = next;
       for (const canvas of [underEl, tracesEl]) {
         canvas.width = next.W;
