@@ -38,6 +38,14 @@ assert(isequaln(EEG.etc.dda.variants, R.variants), 'pop_dda variants differ from
 assert(isequal(EEG.etc.dda.window_centers_seconds, R.window_centers_seconds), 'window centers differ');
 assert(~isempty(strfind(com, 'pop_dda(EEG')), com);
 
+filtered = pop_dda(EEG, 'wl', 256, 'ws', 128, 'highpass', 1, 'lowpass', 40, 'notch', 60, ...
+    'reference', 'average', 'binary', ddalab);
+assert(isfield(filtered.etc.dda, 'variants'), 'filtered pop_dda result missing');
+
+[land, lcom] = pop_ddalandscape(EEG, 'wl', 256, 'ws', 128, 'delay_min', 1, 'delay_max', 5, 'binary', ddalab);
+assert(isequal(land.etc.dda_landscape.delays(:)', 1:5), 'pop_ddalandscape delays mismatch');
+assert(~isempty(strfind(lcom, 'pop_ddalandscape(EEG')), lcom);
+
 unlabeled = EEG;
 unlabeled.chanlocs = [];
 unlabeled = pop_dda(unlabeled, 'binary', ddalab);
@@ -56,7 +64,8 @@ assert(refused, 'an epoched dataset was not refused');
 fig = figure;
 uimenu(fig, 'label', 'Tools', 'tag', 'tools');
 eegplugin_ddalab(fig, struct('check_cont', '', 'no_check', ''), struct('store_and_hist', '', 'add_to_hist', ''));
-assert(~isempty(findobj(fig, 'tag', 'pop_dda')) && ~isempty(findobj(fig, 'tag', 'pop_ddaplot')), 'menu items missing');
+assert(~isempty(findobj(fig, 'tag', 'pop_dda')) && ~isempty(findobj(fig, 'tag', 'pop_ddalandscape')) && ...
+    ~isempty(findobj(fig, 'tag', 'pop_ddaplot')), 'menu items missing');
 close(fig);
 
 assert(strcmp(pop_ddaplot(EEG), 'pop_ddaplot(EEG);'));
