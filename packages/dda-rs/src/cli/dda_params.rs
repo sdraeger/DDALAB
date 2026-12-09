@@ -147,7 +147,11 @@ impl PhysicalTiming {
     }
 }
 
-fn seconds_to_samples(seconds: f64, sample_rate_hz: f64, flag: &str) -> Result<u32, String> {
+pub(crate) fn seconds_to_samples(
+    seconds: f64,
+    sample_rate_hz: f64,
+    flag: &str,
+) -> Result<u32, String> {
     let raw = seconds * sample_rate_hz;
     if !raw.is_finite() || raw <= 0.0 || raw > u32::MAX as f64 {
         return Err(format!(

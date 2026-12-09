@@ -115,7 +115,7 @@ impl Sink {
 impl RangeArgs {
     /// The first and last sample of this range on `info`'s recording `file`: samples win over seconds, which become
     /// samples as `_start_sample` of the Python readers does; the end defaults to the last sample.
-    fn samples(&self, info: &RecordingInfo, file: &str) -> Result<(u64, u64), String> {
+    pub(super) fn samples(&self, info: &RecordingInfo, file: &str) -> Result<(u64, u64), String> {
         let total = info.sample_count;
         let sample = |seconds: Option<f64>, samples: Option<u64>| {
             samples.or(seconds.map(|s| (s * info.sample_rate_hz + 1e-6).floor().max(0.0) as u64))

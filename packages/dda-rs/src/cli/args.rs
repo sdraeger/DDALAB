@@ -41,6 +41,8 @@ pub enum Command {
     Predict(PredictArgs),
     /// Run DDA live on a Lab Streaming Layer stream: results to stdout, LSL outlets and the web app
     Stream(StreamArgs),
+    /// Sweep 2D ST delay pairs (tau1 < tau2) and return the mean fit-error landscape as JSON
+    Landscape(LandscapeArgs),
 }
 
 #[derive(Args)]
@@ -498,6 +500,72 @@ pub struct SamplesArgs {
     /// Output .npy file: little-endian f64, shape (count, channels), SI units
     #[arg(short, long)]
     pub output: String,
+}
+
+#[derive(Args)]
+pub struct LandscapeArgs {
+    /// Input data file path (EDF, BDF, BrainVision .vhdr, EEGLAB .set, FIFF .fif, NWB .nwb, ASCII/TXT/CSV)
+    #[arg(long)]
+    pub file: String,
+
+    /// 0-based indices into the analysis channels (`ddalab inspect` shows the list).
+    /// Defaults to every analysis channel BIDS channels.tsv does not mark bad.
+    #[arg(long, num_args = 1..)]
+    pub channels: Option<Vec<usize>>,
+
+    #[command(flatten)]
+    pub range: RangeArgs,
+
+    /// Window length in samples (default: 2000; mutually exclusive with --wl-s)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub wl: Option<u32>,
+
+    /// Window length in seconds, converted to samples from the recording's sampling rate
+    #[arg(long, conflicts_with = "wl", value_parser = positive_seconds)]
+    pub wl_s: Option<f64>,
+
+    /// Window step in samples (default: 1000, or half of --wl-s when --wl-s is used; mutually exclusive with --ws-s)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub ws: Option<u32>,
+
+    /// Window step in seconds, converted to samples from the recording's sampling rate
+    #[arg(long, conflicts_with = "ws", value_parser = positive_seconds)]
+    pub ws_s: Option<f64>,
+
+    /// Smallest delay (tau) in samples (1 <= delay_min < delay_max <= delay_min + 60)
+    #[arg(long, default_value_t = 1)]
+    pub delay_min: i32,
+
+    /// Largest delay (tau) in samples (1 <= delay_min < delay_max <= delay_min + 60)
+    #[arg(long, default_value_t = 20)]
+    pub delay_max: i32,
+
+    /// Model dimension
+    #[arg(long, default_value_t = crate::DEFAULT_MODEL_DIMENSION)]
+    pub dm: u32,
+
+    /// Polynomial order
+    #[arg(long, default_value_t = crate::DEFAULT_POLYNOMIAL_ORDER)]
+    pub order: u32,
+
+    /// Model term indices (for -MODEL), e.g. 1 2 10
+    #[arg(long, num_args = 1.., default_values_t = crate::DEFAULT_MODEL_TERMS)]
+    pub model: Vec<i32>,
+
+    /// Sampling rate in Hz for text files, which store none
+    #[arg(long)]
+    pub sr: Option<f64>,
+
+    #[command(flatten)]
+    pub reference: ReferenceArgs,
+
+    /// Output JSON file (default: stdout)
+    #[arg(short, long)]
+    pub output: Option<String>,
+
+    /// Compact JSON output (no indentation)
+    #[arg(long, default_value_t = false)]
+    pub compact: bool,
 }
 
 #[derive(Args)]

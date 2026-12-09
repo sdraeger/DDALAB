@@ -2,6 +2,7 @@ pub mod batch;
 pub mod classify;
 pub mod info;
 pub mod inspect;
+pub mod landscape;
 pub mod mcp;
 pub mod run;
 pub mod samples;

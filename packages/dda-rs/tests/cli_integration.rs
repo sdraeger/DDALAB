@@ -1283,3 +1283,48 @@ fn the_batch_manifest_keys_are_alphabetical() {
         );
     }
 }
+
+#[test]
+fn landscape_sweeps_delay_pairs_and_refuses_bad_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_edf(dir.path());
+    let out = dir.path().join("landscape.json");
+    ddalab()
+        .args(["landscape", "--file"])
+        .arg(&path)
+        .args([
+            "--channels",
+            "0",
+            "1",
+            "--wl",
+            "256",
+            "--ws",
+            "128",
+            "--delay-min",
+            "1",
+            "--delay-max",
+            "5",
+            "--compact",
+            "-o",
+        ])
+        .arg(&out)
+        .assert()
+        .success();
+    let res = read_json(&out);
+    assert_eq!(res["delays"], serde_json::json!([1, 2, 3, 4, 5]));
+    let best = res["best_pair"].as_array().unwrap();
+    assert!(best[0].as_i64().unwrap() < best[1].as_i64().unwrap());
+    assert!(res["min_fit_error"].as_f64().unwrap() > 0.0);
+    assert!(res["windows"].as_u64().unwrap() > 0);
+    assert!(res["mean_fit_error"][0][1].is_number());
+    assert!(res["mean_fit_error"][1][0].is_null());
+
+    ddalab()
+        .args(["landscape", "--file"])
+        .arg(&path)
+        .args(["--wl", "256", "--ws", "128", "--delay-min", "5", "--delay-max", "5"])
+        .assert()
+        .failure()
+        .code(1)
+        .stderr(predicate::str::contains("delay range"));
+}

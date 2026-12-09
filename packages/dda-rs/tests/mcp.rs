@@ -384,3 +384,47 @@ fn a_ping_is_answered_while_a_call_runs() {
     let ids: Vec<i64> = replies.iter().map(|r| r["id"].as_i64().unwrap()).collect();
     assert_eq!(ids, [0, 2, 1], "{replies:?}");
 }
+
+#[test]
+fn delay_landscape_runs_in_hipaa_mode_and_validates_range() {
+    let replies = session(
+        &[],
+        &[
+            initialize(),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            call(
+                2,
+                "delay_landscape",
+                json!({
+                    "file": EDF,
+                    "channels": [0, 1],
+                    "start": 0.0,
+                    "end": 4.0,
+                    "wl": 256,
+                    "ws": 128,
+                    "delay_min": 1,
+                    "delay_max": 4
+                }),
+            ),
+            call(
+                3,
+                "delay_landscape",
+                json!({"file": EDF, "wl": 256, "ws": 128, "delay_min": 4, "delay_max": 4}),
+            ),
+        ],
+    );
+    assert!(tool_names(&replies[1]).contains(&"delay_landscape".to_string()));
+    let (res, error) = content(&replies[2]);
+    assert!(!error, "{res}");
+    assert_eq!(res["delays"], json!([1, 2, 3, 4]));
+    let best = res["best_pair"].as_array().unwrap();
+    assert!(best[0].as_i64().unwrap() < best[1].as_i64().unwrap());
+    assert!(res["mean_fit_error"][0][1].is_number());
+    assert!(res["mean_fit_error"][1][0].is_null());
+    assert!(res["mean_q"][0][1].is_number());
+    assert!(res["mean_q"][1][0].is_null());
+
+    let (message, error) = content(&replies[3]);
+    assert!(error, "{message}");
+    assert!(message.as_str().unwrap().contains("delay range"), "{message}");
+}

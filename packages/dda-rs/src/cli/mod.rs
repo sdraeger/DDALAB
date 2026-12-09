@@ -71,6 +71,7 @@ where
         Command::Classify(args) => commands::classify::execute(args),
         Command::Predict(args) => commands::classify::predict(args),
         Command::Stream(args) => commands::stream::execute(args),
+        Command::Landscape(args) => commands::landscape::execute(args),
     };
     match outcome {
         Ok(()) => exit_codes::SUCCESS,

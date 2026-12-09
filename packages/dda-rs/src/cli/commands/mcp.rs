@@ -284,6 +284,29 @@ fn tools(hipaa: bool) -> Vec<Value> {
             }, "required": ["model", "files"]},
             "annotations": read_only,
         }),
+        json!({
+            "name": "delay_landscape",
+            "title": "Sweep 2D ST delay landscape",
+            "description": "Sweeps all ST delay pairs (tau1 < tau2) in [delay_min, delay_max] on a recording and returns the \
+                2D mean fit-error and first-coefficient matrices (null on and below the diagonal), best_pair and min_fit_error.",
+            "inputSchema": {"type": "object", "properties": {
+                "file": file,
+                "channels": indices("0-based analysis channel indices from inspect_recording"),
+                "start": {"type": "number", "description": "Start time in seconds"},
+                "end": {"type": "number", "description": "End time in seconds"},
+                "wl": {"type": "integer", "minimum": 1, "description": "Window length in samples"},
+                "ws": {"type": "integer", "minimum": 1, "description": "Window step in samples"},
+                "delay_min": {"type": "integer", "minimum": 1, "description": "Smallest delay (tau) in samples, default 1"},
+                "delay_max": {"type": "integer", "minimum": 2, "description": "Largest delay (tau) in samples (at most delay_min + 60), default 20"},
+                "model": {"type": "array", "items": {"type": "integer"}, "description": "Model term indices, such as [1, 2, 10]"},
+                "dm": {"type": "integer", "minimum": 1, "description": "Model dimension, default 4"},
+                "order": {"type": "integer", "minimum": 1, "description": "Polynomial order, default 4"},
+                "sr": sr,
+                "reference": reference,
+                "electrodes": electrodes,
+            }, "required": ["file"]},
+            "annotations": read_only,
+        }),
     ];
     if !hipaa {
         tools.push(json!({
@@ -321,6 +344,7 @@ fn call(name: &str, arguments: Value, hipaa: bool) -> Result<Value, String> {
         "read_samples" => samples(parse(arguments)?),
         "classify" => classify(parse(arguments)?, hipaa),
         "predict" => predict(parse(arguments)?),
+        "delay_landscape" => delay_landscape(parse(arguments)?),
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
@@ -827,4 +851,85 @@ fn predict(args: PredictTool) -> Result<Value, String> {
         sr: args.sr,
         output: None,
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LandscapeTool {
+    file: String,
+    channels: Option<Vec<usize>>,
+    start: Option<f64>,
+    end: Option<f64>,
+    wl: Option<u32>,
+    ws: Option<u32>,
+    delay_min: Option<i32>,
+    delay_max: Option<i32>,
+    model: Option<Vec<i32>>,
+    dm: Option<u32>,
+    order: Option<u32>,
+    sr: Option<f64>,
+    reference: Option<String>,
+    electrodes: Option<String>,
+}
+
+fn delay_landscape(args: LandscapeTool) -> Result<Value, String> {
+    let mut argv = vec![
+        "ddalab".to_string(),
+        "landscape".into(),
+        format!("--file={}", args.file),
+    ];
+    let mut flag = |name: &str, values: Vec<String>| {
+        argv.extend(values.iter().map(|value| format!("--{name}={value}")));
+    };
+    let one = |v: Option<String>| v.into_iter().collect::<Vec<_>>();
+    let all = |values: Option<Vec<i64>>| {
+        values
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+    };
+    flag(
+        "channels",
+        all(args
+            .channels
+            .map(|c| c.into_iter().map(|c| c as i64).collect())),
+    );
+    flag(
+        "model",
+        all(args.model.map(|m| m.into_iter().map(i64::from).collect())),
+    );
+    flag("wl", all(args.wl.map(|v| vec![i64::from(v)])));
+    flag("ws", all(args.ws.map(|v| vec![i64::from(v)])));
+    flag("delay-min", all(args.delay_min.map(|v| vec![i64::from(v)])));
+    flag("delay-max", all(args.delay_max.map(|v| vec![i64::from(v)])));
+    flag("dm", all(args.dm.map(|v| vec![i64::from(v)])));
+    flag("order", all(args.order.map(|v| vec![i64::from(v)])));
+    for (name, value) in [("start", args.start), ("end", args.end), ("sr", args.sr)] {
+        flag(name, one(value.map(|v| v.to_string())));
+    }
+    flag("reference", one(args.reference));
+    flag("electrodes", one(args.electrodes));
+    let Command::Landscape(landscape_args) = Cli::try_parse_from(&argv)
+        .map_err(|e| e.render().to_string())?
+        .command
+    else {
+        unreachable!("argv names the landscape command");
+    };
+    let result = super::landscape::compute(&landscape_args).map_err(|(_, message)| message)?;
+    let round_matrix = |matrix: &[Vec<f64>]| -> Vec<Vec<Value>> {
+        matrix
+            .iter()
+            .map(|row| row.iter().map(|&x| round(x, 6)).collect())
+            .collect()
+    };
+    Ok(json!({
+        "delays": result.delays,
+        "best_pair": result.best_pair,
+        "min_fit_error": round(result.min_fit_error, 6),
+        "windows": result.windows,
+        "elapsed_ms": round(result.elapsed_ms, 4),
+        "mean_fit_error": round_matrix(&result.mean_fit_error),
+        "mean_q": round_matrix(&result.mean_q),
+    }))
 }
