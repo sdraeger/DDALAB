@@ -49,6 +49,7 @@ Publisher: Simon Dräger
 PublisherUrl: https://github.com/sdraeger
 PackageName: DDALAB
 PackageUrl: https://ddalab.org/
+PrivacyUrl: https://github.com/sdraeger/DDALAB/blob/main/PRIVACY.md
 License: MIT
 LicenseUrl: https://github.com/sdraeger/DDALAB/blob/main/LICENSE
 ShortDescription: Delay differential analysis of EEG, iEEG and other multichannel recordings (the ddalab command line)
