@@ -22,6 +22,7 @@ impl Samples {
             kind: ChannelKind::Signal,
             bids_status: None,
             bids_type: None,
+            coords: None,
         };
         let rows = (values.len() / channels) as u64;
         let info = RecordingInfo {

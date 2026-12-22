@@ -43,6 +43,12 @@ pub enum Command {
     Stream(StreamArgs),
     /// Sweep 2D ST delay pairs (tau1 < tau2) and return the mean fit-error landscape as JSON
     Landscape(LandscapeArgs),
+    /// Evaluate declarative signal quality rules (line noise, flatline/clipping, impulse artifacts)
+    Quality(QualityArgs),
+    /// Strictly causal regime-shift / seizure-onset detector with contact and shaft latency ranking
+    Detect(DetectArgs),
+    /// Multi-subject group statistics joining batch results, participants.tsv, events, and optional ROI tables
+    Group(GroupArgs),
 }
 
 #[derive(Args)]
@@ -113,6 +119,22 @@ pub struct StreamArgs {
     /// Stop after this many seconds of stream; default: until interrupted
     #[arg(long)]
     pub duration: Option<f64>,
+
+    /// Causal online Butterworth highpass cutoff in Hz
+    #[arg(long)]
+    pub highpass: Option<f64>,
+
+    /// Causal online Butterworth lowpass cutoff in Hz
+    #[arg(long)]
+    pub lowpass: Option<f64>,
+
+    /// Causal online power-line notch frequency in Hz (e.g. 50 or 60)
+    #[arg(long)]
+    pub notch: Option<f64>,
+
+    /// Record filtered stream samples (`samples.csv`) and live DDA results (`results.jsonl`) to this directory
+    #[arg(long)]
+    pub record: Option<String>,
 
     /// Leave out the JSON line per result on stdout
     #[arg(long)]
@@ -218,6 +240,18 @@ pub struct ClassifyArgs {
     /// The report JSON, with the trained model `ddalab predict` reads
     #[arg(short, long)]
     pub output: String,
+
+    /// Optional zero-phase Butterworth highpass cutoff in Hz
+    #[arg(long)]
+    pub highpass: Option<f64>,
+
+    /// Optional zero-phase Butterworth lowpass cutoff in Hz
+    #[arg(long)]
+    pub lowpass: Option<f64>,
+
+    /// Optional zero-phase power-line notch frequency in Hz (e.g. 50 or 60)
+    #[arg(long)]
+    pub notch: Option<f64>,
 
     /// No progress on stderr
     #[arg(long)]
@@ -424,7 +458,7 @@ pub struct RunArgs {
     #[arg(long, default_value_t = false)]
     pub quiet: bool,
 
-    /// Compute device: cpu, gpu or gpu:N (any graphics card), cuda or cuda:N (a non-cpu device runs the recording whole)
+    /// Compute device: cpu, gpu or gpu:N (any graphics card), cuda or cuda:N
     #[arg(long, default_value = "cpu")]
     pub device: crate::ComputeDevice,
 }
@@ -559,11 +593,245 @@ pub struct LandscapeArgs {
     #[command(flatten)]
     pub reference: ReferenceArgs,
 
+    /// Objective to rank delay pairs: min-fit-error (default), surrogate-gain, or contrast
+    #[arg(long, default_value = "min-fit-error", value_parser = ["min-fit-error", "surrogate-gain", "contrast"])]
+    pub objective: String,
+
+    /// Contrast segment start time in seconds (for --objective contrast)
+    #[arg(long)]
+    pub contrast_start: Option<f64>,
+
+    /// Contrast segment end time in seconds (for --objective contrast)
+    #[arg(long)]
+    pub contrast_end: Option<f64>,
+
+    /// Optional zero-phase Butterworth highpass cutoff in Hz
+    #[arg(long)]
+    pub highpass: Option<f64>,
+
+    /// Optional zero-phase Butterworth lowpass cutoff in Hz
+    #[arg(long)]
+    pub lowpass: Option<f64>,
+
+    /// Optional zero-phase power-line notch frequency in Hz (e.g. 50 or 60)
+    #[arg(long)]
+    pub notch: Option<f64>,
+
     /// Output JSON file (default: stdout)
     #[arg(short, long)]
     pub output: Option<String>,
 
     /// Compact JSON output (no indentation)
+    #[arg(long, default_value_t = false)]
+    pub compact: bool,
+}
+
+#[derive(Args)]
+pub struct QualityArgs {
+    /// Input data file path
+    #[arg(long)]
+    pub file: String,
+
+    /// 0-based analysis channel indices (default: all analysis channels)
+    #[arg(long, num_args = 1..)]
+    pub channels: Option<Vec<usize>>,
+
+    #[command(flatten)]
+    pub range: RangeArgs,
+
+    /// Window length in samples
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub wl: Option<u32>,
+
+    /// Window length in seconds
+    #[arg(long, conflicts_with = "wl", value_parser = positive_seconds)]
+    pub wl_s: Option<f64>,
+
+    /// Window step in samples
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub ws: Option<u32>,
+
+    /// Window step in seconds
+    #[arg(long, conflicts_with = "ws", value_parser = positive_seconds)]
+    pub ws_s: Option<f64>,
+
+    /// Power-line frequency in Hz (50 or 60)
+    #[arg(long, default_value_t = 60.0)]
+    pub line_freq: f64,
+
+    /// Exclude channels whose line-band/broadband power ratio exceeds this value
+    #[arg(long, default_value_t = 0.10)]
+    pub max_line_ratio: f64,
+
+    /// Mask windows whose std falls below ratio * channel median std
+    #[arg(long, default_value_t = 0.01)]
+    pub min_std_ratio: f64,
+
+    /// Sampling rate in Hz for text files
+    #[arg(long)]
+    pub sr: Option<f64>,
+
+    #[command(flatten)]
+    pub reference: ReferenceArgs,
+
+    /// Output JSON file (default: stdout)
+    #[arg(short, long)]
+    pub output: Option<String>,
+
+    /// Compact JSON output
+    #[arg(long, default_value_t = false)]
+    pub compact: bool,
+}
+
+#[derive(Args)]
+pub struct DetectArgs {
+    /// Input data file path
+    #[arg(long)]
+    pub file: String,
+
+    /// 0-based analysis channel indices (default: all analysis channels not marked bad)
+    #[arg(long, num_args = 1..)]
+    pub channels: Option<Vec<usize>>,
+
+    #[command(flatten)]
+    pub range: RangeArgs,
+
+    /// Window length in samples
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub wl: Option<u32>,
+
+    /// Window length in seconds
+    #[arg(long, conflicts_with = "wl", value_parser = positive_seconds)]
+    pub wl_s: Option<f64>,
+
+    /// Window step in samples
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub ws: Option<u32>,
+
+    /// Window step in seconds
+    #[arg(long, conflicts_with = "ws", value_parser = positive_seconds)]
+    pub ws_s: Option<f64>,
+
+    /// Delay values (tau) in samples
+    #[arg(long, num_args = 1.., default_values_t = crate::DEFAULT_DELAYS)]
+    pub delays: Vec<i32>,
+
+    /// Model term indices
+    #[arg(long, num_args = 1.., default_values_t = crate::DEFAULT_MODEL_TERMS)]
+    pub model: Vec<i32>,
+
+    /// Optional zero-phase Butterworth highpass cutoff in Hz
+    #[arg(long)]
+    pub highpass: Option<f64>,
+
+    /// Optional zero-phase Butterworth lowpass cutoff in Hz
+    #[arg(long)]
+    pub lowpass: Option<f64>,
+
+    /// Optional zero-phase power-line notch frequency in Hz
+    #[arg(long)]
+    pub notch: Option<f64>,
+
+    /// Strictly causal rolling baseline duration in seconds
+    #[arg(long, default_value_t = 30.0, value_parser = positive_seconds)]
+    pub baseline_s: f64,
+
+    /// Top-K channel robust z-scores averaged for the aggregate transition score
+    #[arg(long, default_value_t = 3)]
+    pub top_k: usize,
+
+    /// Robust MAD z-score threshold for flagging a regime shift
+    #[arg(long, default_value_t = 4.0)]
+    pub z_threshold: f64,
+
+    /// Minimum consecutive supra-threshold windows required to confirm an onset
+    #[arg(long, default_value_t = 2)]
+    pub min_consecutive: usize,
+
+    /// Merge detected transitions separated by fewer than this many seconds
+    #[arg(long, default_value_t = 5.0)]
+    pub merge_gap_s: f64,
+
+    /// Disable masking flatline/impulse artifact windows prior to baseline scoring
+    #[arg(long, default_value_t = false)]
+    pub no_artifact_mask: bool,
+
+    /// Sampling rate in Hz for text files
+    #[arg(long)]
+    pub sr: Option<f64>,
+
+    #[command(flatten)]
+    pub reference: ReferenceArgs,
+
+    /// Output JSON file (default: stdout)
+    #[arg(short, long)]
+    pub output: Option<String>,
+
+    /// Compact JSON output
+    #[arg(long, default_value_t = false)]
+    pub compact: bool,
+}
+
+#[derive(Args)]
+#[command(group(clap::ArgGroup::new("group_input").required(true).args(["manifest", "results"])))]
+pub struct GroupArgs {
+    /// Batch manifest JSON written by `ddalab batch`
+    #[arg(long, group = "group_input")]
+    pub manifest: Option<String>,
+
+    /// Explicit list of DDALAB result JSON documents
+    #[arg(long, num_args = 1.., group = "group_input")]
+    pub results: Option<Vec<String>>,
+
+    /// BIDS participants.tsv file for group stratification
+    #[arg(long)]
+    pub participants: Option<String>,
+
+    /// Column in participants.tsv defining subject groups (e.g., group, outcome)
+    #[arg(long, requires = "participants")]
+    pub group_col: Option<String>,
+
+    /// Optional TSV mapping channels/contacts to anatomical ROIs (columns: [subject], channel, roi)
+    #[arg(long)]
+    pub roi_map: Option<String>,
+
+    /// Variant to aggregate (default: ST)
+    #[arg(long, default_value = "ST")]
+    pub variant: String,
+
+    /// Metric to aggregate: q (default) or fit_error
+    #[arg(long, default_value = "q", value_parser = ["q", "fit_error"])]
+    pub metric: String,
+
+    /// Optional annotation label substring to restrict windows to matching event spans
+    #[arg(long)]
+    pub event: Option<String>,
+
+    /// Seconds before event onset when filtering by --event
+    #[arg(long, default_value_t = 0.0)]
+    pub event_pre_s: f64,
+
+    /// Seconds after event onset when annotation duration is 0
+    #[arg(long, default_value_t = 2.0)]
+    pub event_post_s: f64,
+
+    /// Number of subject-level permutations for two-group p-values
+    #[arg(long, default_value_t = 1000)]
+    pub permutations: usize,
+
+    /// Deterministic PRNG seed for permutation tests
+    #[arg(long, default_value_t = 0xDD41_AB01)]
+    pub seed: u64,
+
+    /// Optional tidy CSV path for per-subject feature rows
+    #[arg(long)]
+    pub csv: Option<String>,
+
+    /// Output JSON file (default: stdout)
+    #[arg(short, long)]
+    pub output: Option<String>,
+
+    /// Compact JSON output
     #[arg(long, default_value_t = false)]
     pub compact: bool,
 }
@@ -590,6 +858,10 @@ pub struct BatchArgs {
     #[arg(long)]
     pub output_dir: Option<String>,
 
+    /// Write outputs under --output-dir using BIDS-Derivatives paths (`sub-<id>/..._desc-dda<VAR>_dda.json`) and dataset_description.json
+    #[arg(long, default_value_t = false, requires = "output_dir")]
+    pub bids_derivatives: bool,
+
     /// Memory budget for the samples one block of windows reads, in MiB
     #[arg(long, default_value_t = DEFAULT_BLOCK_MB)]
     pub block_mb: u64,
@@ -610,9 +882,17 @@ pub struct BatchArgs {
     #[arg(long, default_value_t = false)]
     pub quiet: bool,
 
-    /// Compute device: cpu, gpu or gpu:N (any graphics card), cuda or cuda:N (a non-cpu device runs the recording whole)
+    /// Compute device: cpu, gpu or gpu:N (any graphics card), cuda or cuda:N
     #[arg(long, default_value = "cpu")]
     pub device: crate::ComputeDevice,
+
+    /// Evaluate quality rules per recording and exclude line-noise channels before running DDA
+    #[arg(long, default_value_t = false)]
+    pub exclude_noisy: bool,
+
+    /// Power-line frequency in Hz for --exclude-noisy (50 or 60)
+    #[arg(long, default_value_t = 60.0)]
+    pub line_freq: f64,
 }
 
 /// Parse a channel pair string "i,j" into [usize; 2].

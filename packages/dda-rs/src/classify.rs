@@ -64,6 +64,10 @@ pub struct SearchConfig {
     pub folds: usize,
     pub shrinkage: f64,
     pub nested: bool,
+    #[serde(default)]
+    pub preprocessing_options: PreprocessingOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_rate: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -94,6 +98,10 @@ pub struct ClassifierModel {
     /// The reference the channels were derived with; new recordings are read with it too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<crate::io::Reference>,
+    #[serde(default)]
+    pub preprocessing_options: PreprocessingOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_rate: Option<f64>,
     pub feature_names: Vec<String>,
     pub lda: Lda,
 }
@@ -185,6 +193,33 @@ fn finite_mean(row: &[f64]) -> f64 {
     } else {
         sum / n as f64
     }
+}
+
+fn filter_segment_rows(
+    samples: &[Vec<f64>],
+    options: &PreprocessingOptions,
+    sampling_rate: Option<f64>,
+) -> Result<Vec<Vec<f64>>> {
+    let spec = crate::preprocessing::FilterSpec::from_options(options);
+    if !spec.is_active() || samples.is_empty() {
+        return Ok(samples.to_vec());
+    }
+    crate::preprocessing::validate_preprocessing(options, sampling_rate)?;
+    let rate = sampling_rate.unwrap();
+    let n_rows = samples.len();
+    let n_cols = samples[0].len();
+    let mut out = samples.to_vec();
+    let mut col = vec![0.0_f64; n_rows];
+    for c in 0..n_cols {
+        for r in 0..n_rows {
+            col[r] = samples[r][c];
+        }
+        crate::preprocessing::filtfilt_channel(&mut col, spec, rate);
+        for r in 0..n_rows {
+            out[r][c] = col[r];
+        }
+    }
+    Ok(out)
 }
 
 /// The features of `samples` under `structure`: per channel, the window means of each coefficient, then of rho.
@@ -886,8 +921,35 @@ pub fn select(
             "cross-validation needs two groups (subjects or recordings) and two folds; there are {group_total} groups"
         )));
     }
+    let filtered_segments: Option<Vec<Segment>> = if crate::preprocessing::FilterSpec::from_options(
+        &config.preprocessing_options,
+    )
+    .is_active()
+    {
+        crate::preprocessing::validate_preprocessing(
+            &config.preprocessing_options,
+            config.sampling_rate,
+        )?;
+        let mut out = Vec::with_capacity(segments.len());
+        for s in segments {
+            out.push(Segment {
+                label: s.label.clone(),
+                group: s.group.clone(),
+                source: s.source.clone(),
+                samples: filter_segment_rows(
+                    &s.samples,
+                    &config.preprocessing_options,
+                    config.sampling_rate,
+                )?,
+            });
+        }
+        Some(out)
+    } else {
+        None
+    };
+    let active_segments = filtered_segments.as_deref().unwrap_or(segments);
     let cache = FeatureCache {
-        segments,
+        segments: active_segments,
         config: (config.wl, config.ws, config.dm, config.order),
         known: Mutex::new(HashMap::new()),
     };
@@ -942,6 +1004,8 @@ pub fn select(
         order: config.order,
         channels,
         reference: None,
+        preprocessing_options: config.preprocessing_options.clone(),
+        sampling_rate: config.sampling_rate,
         lda: Lda::fit(&x, &y, &classes, config.shrinkage),
     };
     let mut segments_per_class = BTreeMap::new();
@@ -974,10 +1038,22 @@ pub fn select(
 impl ClassifierModel {
     /// The class of `samples` (rows of `channels`) and each class's discriminant.
     pub fn classify(&self, samples: &[Vec<f64>]) -> Result<(String, Vec<f64>)> {
+        let filtered = if crate::preprocessing::FilterSpec::from_options(&self.preprocessing_options)
+            .is_active()
+        {
+            Some(filter_segment_rows(
+                samples,
+                &self.preprocessing_options,
+                self.sampling_rate,
+            )?)
+        } else {
+            None
+        };
+        let active = filtered.as_deref().unwrap_or(samples);
         let x = features(
             &self.structure,
             (self.wl, self.ws, self.dm, self.order),
-            samples,
+            active,
         )?;
         let scores = self.lda.scores(&x);
         Ok((self.lda.classes[argmax(&scores)].clone(), scores))
@@ -1073,6 +1149,8 @@ mod tests {
             folds: 2,
             shrinkage: 0.1,
             nested: false,
+            preprocessing_options: PreprocessingOptions::default(),
+            sampling_rate: None,
         };
         let error = select(&segments, vec!["A".into(), "B".into()], config, 3).unwrap_err();
         assert!(error.to_string().contains("terms"), "{error}");
@@ -1118,6 +1196,8 @@ mod tests {
             folds: 3,
             shrinkage: 0.1,
             nested: true,
+            preprocessing_options: PreprocessingOptions::default(),
+            sampling_rate: None,
         };
         let report = select(&segments, vec!["A".into(), "B".into()], config, 5).unwrap();
         assert_eq!(report.classes, ["fast", "slow"]);
@@ -1151,6 +1231,8 @@ mod tests {
             folds: 2,
             shrinkage: 0.1,
             nested: true,
+            preprocessing_options: PreprocessingOptions::default(),
+            sampling_rate: None,
         };
         let report = select(&segments, vec!["A".into(), "B".into()], config, 2).unwrap();
         assert!(report.nested_score.is_none(), "{report:?}");
@@ -1179,6 +1261,8 @@ mod tests {
             folds: 5,
             shrinkage: 0.1,
             nested: false,
+            preprocessing_options: PreprocessingOptions::default(),
+            sampling_rate: None,
         };
         assert!(select(&segments, vec!["A".into(), "B".into()], config, 3)
             .unwrap_err()

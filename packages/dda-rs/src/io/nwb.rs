@@ -344,6 +344,14 @@ enum DataLayout {
         addr: u64,
         chunk_dims: Vec<u64>,
     },
+    ChunkedFixedArray {
+        addr: u64,
+        chunk_dims: Vec<u64>,
+    },
+    ChunkedExtensibleArray {
+        addr: u64,
+        chunk_dims: Vec<u64>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -741,6 +749,22 @@ impl H5File {
                         let addr = c.offset(self.cfg)?;
                         Ok(DataLayout::ChunkedImplicit { addr, chunk_dims })
                     }
+                    3 => {
+                        // Fixed Array (1-D / N-D fixed-size chunked datasets)
+                        let _page_bits = c.u8()?;
+                        let addr = c.offset(self.cfg)?;
+                        Ok(DataLayout::ChunkedFixedArray { addr, chunk_dims })
+                    }
+                    4 => {
+                        // Extensible Array (chunked datasets with one unlimited dimension)
+                        let _max_bits = c.u8()?;
+                        let _idx_elmts = c.u8()?;
+                        let _min_ptrs = c.u8()?;
+                        let _min_elmts = c.u8()?;
+                        let _page_bits = c.u8()?;
+                        let addr = c.offset(self.cfg)?;
+                        Ok(DataLayout::ChunkedExtensibleArray { addr, chunk_dims })
+                    }
                     other => Err(unsupported(format!(
                         "unsupported HDF5 v4 chunk indexing type {other} (try repacking with h5repack -L / standard chunking)"
                     ))),
@@ -1041,6 +1065,445 @@ impl H5File {
         Ok(())
     }
 
+    /// Decodes one Fixed/Extensible Array chunk entry (`client_id == 0` unfiltered, `1` filtered).
+    fn decode_array_chunk_entry(
+        &self,
+        entry: &[u8],
+        client_id: u8,
+        default_chunk_bytes: u32,
+    ) -> Result<Option<ChunkLoc>> {
+        let mut c = Cursor::new(entry);
+        let addr = c.offset(self.cfg)?;
+        if self.cfg.is_undef(addr) {
+            return Ok(None);
+        }
+        let byte_size = match client_id {
+            0 => default_chunk_bytes,
+            1 => {
+                let size_width = entry
+                    .len()
+                    .checked_sub(self.cfg.offset_size + 4)
+                    .ok_or_else(|| malformed("truncated filtered HDF5 array chunk entry"))?;
+                let sz = H5Config::read_u_var(c.take(size_width)?, size_width)? as u32;
+                let _filter_mask = c.u32_le()?;
+                if sz == 0 {
+                    return Ok(None);
+                }
+                sz
+            }
+            other => {
+                return Err(unsupported(format!(
+                    "unsupported HDF5 chunk array client_id {other}"
+                )));
+            }
+        };
+        Ok(Some(ChunkLoc { addr, byte_size }))
+    }
+
+    fn insert_linear_chunk(
+        out: &mut BTreeMap<(u64, u64), ChunkLoc>,
+        linear_idx: u64,
+        chunk_rows: u64,
+        chunk_cols: u64,
+        col_chunks: u64,
+        loc: ChunkLoc,
+    ) {
+        let rc = linear_idx / col_chunks.max(1);
+        let cc = linear_idx % col_chunks.max(1);
+        out.insert((rc * chunk_rows, cc * chunk_cols), loc);
+    }
+
+    /// Reads an HDF5 v4 Fixed Array (`FAHD` -> `FADB`) chunk index into `(row, col) -> ChunkLoc`.
+    fn read_fixed_array_chunks(
+        &self,
+        hdr_addr: u64,
+        dims: &[u64],
+        chunk_dims: &[u64],
+        elem_size: usize,
+        out: &mut BTreeMap<(u64, u64), ChunkLoc>,
+    ) -> Result<()> {
+        if self.cfg.is_undef(hdr_addr) {
+            return Ok(());
+        }
+        let hdr_len = 8 + self.cfg.length_size + self.cfg.offset_size + 4;
+        let hdr_buf = self.read_bytes(hdr_addr, hdr_len)?;
+        if &hdr_buf[0..4] != b"FAHD" {
+            return Err(malformed("expected FAHD fixed array header signature"));
+        }
+        let mut c = Cursor::new(&hdr_buf[4..]);
+        let version = c.u8()?;
+        if version != 0 {
+            return Err(unsupported(format!(
+                "unsupported HDF5 fixed array header version {version}"
+            )));
+        }
+        let client_id = c.u8()?;
+        let entry_size = c.u8()? as usize;
+        let page_bits = c.u8()?;
+        let max_nelmts = c.length(self.cfg)? as usize;
+        let dblk_addr = c.offset(self.cfg)?;
+        if self.cfg.is_undef(dblk_addr) || max_nelmts == 0 || entry_size == 0 {
+            return Ok(());
+        }
+
+        let chunk_rows = chunk_dims.first().copied().unwrap_or(1).max(1);
+        let chunk_cols = chunk_dims.get(1).copied().unwrap_or(1).max(1);
+        let col_chunks = dims
+            .get(1)
+            .copied()
+            .unwrap_or(1)
+            .div_ceil(chunk_cols)
+            .max(1);
+        let default_chunk_bytes = chunk_dims
+            .iter()
+            .copied()
+            .product::<u64>()
+            .saturating_mul(elem_size as u64) as u32;
+
+        let page_nelmts = if page_bits > 0 && page_bits < 31 {
+            1usize << page_bits
+        } else {
+            usize::MAX
+        };
+        let paged = max_nelmts > page_nelmts;
+        let npages = if paged {
+            max_nelmts.div_ceil(page_nelmts)
+        } else {
+            0
+        };
+        let bitmap_len = if paged { npages.div_ceil(8) } else { 0 };
+        let prefix_len = 6 + self.cfg.offset_size + bitmap_len + if paged { 4 } else { 0 };
+        let prefix = self.read_bytes(dblk_addr, prefix_len)?;
+        if &prefix[0..4] != b"FADB" {
+            return Err(malformed("expected FADB fixed array data block signature"));
+        }
+        if prefix[4] != 0 {
+            return Err(unsupported(format!(
+                "unsupported HDF5 fixed array data block version {}",
+                prefix[4]
+            )));
+        }
+        let bitmap = &prefix[6 + self.cfg.offset_size..6 + self.cfg.offset_size + bitmap_len];
+
+        if !paged {
+            let entries = self.read_bytes(dblk_addr + prefix_len as u64, max_nelmts * entry_size)?;
+            for idx in 0..max_nelmts {
+                let slice = &entries[idx * entry_size..(idx + 1) * entry_size];
+                if let Some(loc) =
+                    self.decode_array_chunk_entry(slice, client_id, default_chunk_bytes)?
+                {
+                    Self::insert_linear_chunk(
+                        out,
+                        idx as u64,
+                        chunk_rows,
+                        chunk_cols,
+                        col_chunks,
+                        loc,
+                    );
+                }
+            }
+        } else {
+            let mut page_off = dblk_addr + prefix_len as u64;
+            for p in 0..npages {
+                let count = page_nelmts.min(max_nelmts - p * page_nelmts);
+                let page_bytes = count * entry_size;
+                let is_init = (bitmap[p / 8] & (1u8 << (p % 8))) != 0;
+                if is_init {
+                    let entries = self.read_bytes(page_off, page_bytes)?;
+                    let base = p * page_nelmts;
+                    for i in 0..count {
+                        let slice = &entries[i * entry_size..(i + 1) * entry_size];
+                        if let Some(loc) =
+                            self.decode_array_chunk_entry(slice, client_id, default_chunk_bytes)?
+                        {
+                            Self::insert_linear_chunk(
+                                out,
+                                (base + i) as u64,
+                                chunk_rows,
+                                chunk_cols,
+                                col_chunks,
+                                loc,
+                            );
+                        }
+                    }
+                }
+                page_off += page_bytes as u64 + 4;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads an HDF5 v4 Extensible Array (`EAHD` -> `EAIB` -> `EASB` -> `EADB`) chunk index.
+    fn read_extensible_array_chunks(
+        &self,
+        hdr_addr: u64,
+        dims: &[u64],
+        chunk_dims: &[u64],
+        elem_size: usize,
+        out: &mut BTreeMap<(u64, u64), ChunkLoc>,
+    ) -> Result<()> {
+        if self.cfg.is_undef(hdr_addr) {
+            return Ok(());
+        }
+        let hdr_len = 12 + 6 * self.cfg.length_size + self.cfg.offset_size + 4;
+        let hdr_buf = self.read_bytes(hdr_addr, hdr_len)?;
+        if &hdr_buf[0..4] != b"EAHD" {
+            return Err(malformed("expected EAHD extensible array header signature"));
+        }
+        let mut c = Cursor::new(&hdr_buf[4..]);
+        let version = c.u8()?;
+        if version != 0 {
+            return Err(unsupported(format!(
+                "unsupported HDF5 extensible array header version {version}"
+            )));
+        }
+        let client_id = c.u8()?;
+        let entry_size = c.u8()? as usize;
+        let max_nelmts_bits = c.u8()? as usize;
+        let idx_blk_elmts = c.u8()? as usize;
+        let data_blk_min_elmts = c.u8()? as usize;
+        let sup_blk_min_data_ptrs = c.u8()? as usize;
+        let max_dblk_page_nelmts_bits = c.u8()? as usize;
+        for _ in 0..6 {
+            let _ = c.length(self.cfg)?;
+        }
+        let idx_blk_addr = c.offset(self.cfg)?;
+        if self.cfg.is_undef(idx_blk_addr) || entry_size == 0 || data_blk_min_elmts == 0 {
+            return Ok(());
+        }
+
+        let chunk_rows = chunk_dims.first().copied().unwrap_or(1).max(1);
+        let chunk_cols = chunk_dims.get(1).copied().unwrap_or(1).max(1);
+        let col_chunks = dims
+            .get(1)
+            .copied()
+            .unwrap_or(1)
+            .div_ceil(chunk_cols)
+            .max(1);
+        let default_chunk_bytes = chunk_dims
+            .iter()
+            .copied()
+            .product::<u64>()
+            .saturating_mul(elem_size as u64) as u32;
+
+        let log2_min_elmts = data_blk_min_elmts.trailing_zeros() as usize;
+        let log2_min_ptrs = sup_blk_min_data_ptrs.max(1).trailing_zeros() as usize;
+        let nsblks = 1 + max_nelmts_bits.saturating_sub(log2_min_elmts);
+        let iblock_nsblks = 2 * log2_min_ptrs;
+        let ndblk_addrs = 2 * sup_blk_min_data_ptrs.saturating_sub(1);
+        let nsblk_addrs = nsblks.saturating_sub(iblock_nsblks);
+        let dblk_page_nelmts = if max_dblk_page_nelmts_bits > 0 && max_dblk_page_nelmts_bits < 31 {
+            1usize << max_dblk_page_nelmts_bits
+        } else {
+            usize::MAX
+        };
+        let arr_off_size = max_nelmts_bits.div_ceil(8);
+
+        let iblk_len = 6
+            + self.cfg.offset_size
+            + idx_blk_elmts * entry_size
+            + (ndblk_addrs + nsblk_addrs) * self.cfg.offset_size
+            + 4;
+        let iblk_buf = self.read_bytes(idx_blk_addr, iblk_len)?;
+        if &iblk_buf[0..4] != b"EAIB" {
+            return Err(malformed(
+                "expected EAIB extensible array index block signature",
+            ));
+        }
+        let mut ic = Cursor::new(&iblk_buf[4..]);
+        let _iblk_ver = ic.u8()?;
+        let _iblk_client = ic.u8()?;
+        let _iblk_hdr = ic.offset(self.cfg)?;
+
+        for idx in 0..idx_blk_elmts {
+            let slice = ic.take(entry_size)?;
+            if let Some(loc) =
+                self.decode_array_chunk_entry(slice, client_id, default_chunk_bytes)?
+            {
+                Self::insert_linear_chunk(out, idx as u64, chunk_rows, chunk_cols, col_chunks, loc);
+            }
+        }
+
+        let mut dblk_addrs = Vec::with_capacity(ndblk_addrs);
+        for _ in 0..ndblk_addrs {
+            dblk_addrs.push(ic.offset(self.cfg)?);
+        }
+        let mut sblk_addrs = Vec::with_capacity(nsblk_addrs);
+        for _ in 0..nsblk_addrs {
+            sblk_addrs.push(ic.offset(self.cfg)?);
+        }
+
+        let mut dblk_cursor = 0usize;
+        let mut next_idx = idx_blk_elmts as u64;
+        for u in 0..iblock_nsblks.min(nsblks) {
+            let s_ndblks = 1usize << (u / 2);
+            let s_dblk_nelmts = data_blk_min_elmts << ((u + 1) / 2);
+            for _ in 0..s_ndblks {
+                let addr = dblk_addrs
+                    .get(dblk_cursor)
+                    .copied()
+                    .unwrap_or(self.cfg.undef_addr());
+                dblk_cursor += 1;
+                if !self.cfg.is_undef(addr) {
+                    self.read_ea_dblock(
+                        addr,
+                        next_idx,
+                        s_dblk_nelmts,
+                        dblk_page_nelmts,
+                        None,
+                        entry_size,
+                        arr_off_size,
+                        client_id,
+                        default_chunk_bytes,
+                        chunk_rows,
+                        chunk_cols,
+                        col_chunks,
+                        out,
+                    )?;
+                }
+                next_idx += s_dblk_nelmts as u64;
+            }
+        }
+
+        for (i, &sblk_addr) in sblk_addrs.iter().enumerate() {
+            let u = iblock_nsblks + i;
+            let s_ndblks = 1usize << (u / 2);
+            let s_dblk_nelmts = data_blk_min_elmts << ((u + 1) / 2);
+            if !self.cfg.is_undef(sblk_addr) {
+                let dblk_npages = if s_dblk_nelmts > dblk_page_nelmts {
+                    s_dblk_nelmts / dblk_page_nelmts
+                } else {
+                    0
+                };
+                let page_init_size = if dblk_npages > 0 {
+                    dblk_npages.div_ceil(8)
+                } else {
+                    0
+                };
+                let tot_page_init = s_ndblks * page_init_size;
+                let sblk_len = 6
+                    + self.cfg.offset_size
+                    + arr_off_size
+                    + tot_page_init
+                    + s_ndblks * self.cfg.offset_size
+                    + 4;
+                let sblk_buf = self.read_bytes(sblk_addr, sblk_len)?;
+                if &sblk_buf[0..4] != b"EASB" {
+                    return Err(malformed(
+                        "expected EASB extensible array super block signature",
+                    ));
+                }
+                let mut sc = Cursor::new(&sblk_buf[4..]);
+                let _sver = sc.u8()?;
+                let _sclient = sc.u8()?;
+                let _shdr = sc.offset(self.cfg)?;
+                let _block_off = H5Config::read_u_var(sc.take(arr_off_size)?, arr_off_size)?;
+                let page_bitmaps = sc.take(tot_page_init)?;
+                for d in 0..s_ndblks {
+                    let daddr = sc.offset(self.cfg)?;
+                    let d_idx = next_idx + (d * s_dblk_nelmts) as u64;
+                    if !self.cfg.is_undef(daddr) {
+                        let bm = if page_init_size > 0 {
+                            Some(&page_bitmaps[d * page_init_size..(d + 1) * page_init_size])
+                        } else {
+                            None
+                        };
+                        self.read_ea_dblock(
+                            daddr,
+                            d_idx,
+                            s_dblk_nelmts,
+                            dblk_page_nelmts,
+                            bm,
+                            entry_size,
+                            arr_off_size,
+                            client_id,
+                            default_chunk_bytes,
+                            chunk_rows,
+                            chunk_cols,
+                            col_chunks,
+                            out,
+                        )?;
+                    }
+                }
+            }
+            next_idx += (s_ndblks * s_dblk_nelmts) as u64;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_ea_dblock(
+        &self,
+        addr: u64,
+        base_idx: u64,
+        nelmts: usize,
+        page_nelmts: usize,
+        page_bitmap: Option<&[u8]>,
+        entry_size: usize,
+        arr_off_size: usize,
+        client_id: u8,
+        default_chunk_bytes: u32,
+        chunk_rows: u64,
+        chunk_cols: u64,
+        col_chunks: u64,
+        out: &mut BTreeMap<(u64, u64), ChunkLoc>,
+    ) -> Result<()> {
+        let paged = nelmts > page_nelmts;
+        let prefix_len = 6 + self.cfg.offset_size + arr_off_size + if paged { 4 } else { 0 };
+        let prefix = self.read_bytes(addr, prefix_len)?;
+        if &prefix[0..4] != b"EADB" {
+            return Err(malformed(
+                "expected EADB extensible array data block signature",
+            ));
+        }
+        if !paged {
+            let entries = self.read_bytes(addr + prefix_len as u64, nelmts * entry_size)?;
+            for i in 0..nelmts {
+                let slice = &entries[i * entry_size..(i + 1) * entry_size];
+                if let Some(loc) =
+                    self.decode_array_chunk_entry(slice, client_id, default_chunk_bytes)?
+                {
+                    Self::insert_linear_chunk(
+                        out,
+                        base_idx + i as u64,
+                        chunk_rows,
+                        chunk_cols,
+                        col_chunks,
+                        loc,
+                    );
+                }
+            }
+        } else {
+            let npages = nelmts / page_nelmts;
+            let mut page_off = addr + prefix_len as u64;
+            let page_bytes = page_nelmts * entry_size;
+            for p in 0..npages {
+                let is_init = page_bitmap.is_none_or(|bm| (bm[p / 8] & (1u8 << (p % 8))) != 0);
+                if is_init {
+                    let entries = self.read_bytes(page_off, page_bytes)?;
+                    let pbase = base_idx + (p * page_nelmts) as u64;
+                    for i in 0..page_nelmts {
+                        let slice = &entries[i * entry_size..(i + 1) * entry_size];
+                        if let Some(loc) =
+                            self.decode_array_chunk_entry(slice, client_id, default_chunk_bytes)?
+                        {
+                            Self::insert_linear_chunk(
+                                out,
+                                pbase + i as u64,
+                                chunk_rows,
+                                chunk_cols,
+                                col_chunks,
+                                loc,
+                            );
+                        }
+                    }
+                }
+                page_off += page_bytes as u64 + 4;
+            }
+        }
+        Ok(())
+    }
+
     /// Reads an entire small 1D dataset as `f64` values (for `timestamps`, `start_time`, `stop_time`, `electrodes`).
     fn read_1d_f64(&self, addr: u64, limit: usize) -> Result<Vec<f64>> {
         let obj = self.read_object(addr)?;
@@ -1149,6 +1612,38 @@ impl H5File {
                     return Ok(vec![0u8; max_bytes]);
                 }
                 self.read_bytes(*addr, max_bytes)
+            }
+            Some(DataLayout::ChunkedFixedArray { addr, chunk_dims }) => {
+                let dims = obj.dims.as_deref().unwrap_or(&[]);
+                let mut chunks = BTreeMap::new();
+                self.read_fixed_array_chunks(*addr, dims, chunk_dims, elem_size, &mut chunks)?;
+                let mut out = Vec::with_capacity(max_bytes);
+                for loc in chunks.values() {
+                    if out.len() >= max_bytes {
+                        break;
+                    }
+                    let raw = self.read_bytes(loc.addr, loc.byte_size as usize)?;
+                    let decoded = apply_filters_reverse(raw, &obj.filters, elem_size)?;
+                    out.extend_from_slice(&decoded);
+                }
+                out.truncate(max_bytes);
+                Ok(out)
+            }
+            Some(DataLayout::ChunkedExtensibleArray { addr, chunk_dims }) => {
+                let dims = obj.dims.as_deref().unwrap_or(&[]);
+                let mut chunks = BTreeMap::new();
+                self.read_extensible_array_chunks(*addr, dims, chunk_dims, elem_size, &mut chunks)?;
+                let mut out = Vec::with_capacity(max_bytes);
+                for loc in chunks.values() {
+                    if out.len() >= max_bytes {
+                        break;
+                    }
+                    let raw = self.read_bytes(loc.addr, loc.byte_size as usize)?;
+                    let decoded = apply_filters_reverse(raw, &obj.filters, elem_size)?;
+                    out.extend_from_slice(&decoded);
+                }
+                out.truncate(max_bytes);
+                Ok(out)
             }
             None => Err(malformed("dataset missing data layout")),
         }
@@ -1566,7 +2061,7 @@ pub fn open_nwb(files: &FileSet, name: &str) -> Result<Box<dyn Reader>> {
                 cache: Mutex::new(Vec::new()),
             }
         }
-        Some(DataLayout::ChunkedImplicit { addr, chunk_dims }) => {
+            Some(DataLayout::ChunkedImplicit { addr, chunk_dims }) => {
             let chunk_rows = chunk_dims.first().copied().unwrap_or(sample_count);
             let chunk_cols = chunk_dims.get(1).copied().unwrap_or(n_channels as u64);
             let row_chunks = sample_count.div_ceil(chunk_rows);
@@ -1594,6 +2089,40 @@ pub fn open_nwb(files: &FileSet, name: &str) -> Result<Box<dyn Reader>> {
                 cache: Mutex::new(Vec::new()),
             }
         }
+        Some(DataLayout::ChunkedFixedArray { addr, chunk_dims }) => {
+            let chunk_rows = chunk_dims.first().copied().unwrap_or(sample_count).max(1);
+            let chunk_cols = chunk_dims
+                .get(1)
+                .copied()
+                .unwrap_or(n_channels as u64)
+                .max(1);
+            let mut chunks = BTreeMap::new();
+            h5.read_fixed_array_chunks(addr, dims, &chunk_dims, elem_size, &mut chunks)?;
+            Storage::Chunked {
+                chunk_rows,
+                chunk_cols,
+                chunks,
+                filters: data_hdr.filters.clone(),
+                cache: Mutex::new(Vec::new()),
+            }
+        }
+        Some(DataLayout::ChunkedExtensibleArray { addr, chunk_dims }) => {
+            let chunk_rows = chunk_dims.first().copied().unwrap_or(sample_count).max(1);
+            let chunk_cols = chunk_dims
+                .get(1)
+                .copied()
+                .unwrap_or(n_channels as u64)
+                .max(1);
+            let mut chunks = BTreeMap::new();
+            h5.read_extensible_array_chunks(addr, dims, &chunk_dims, elem_size, &mut chunks)?;
+            Storage::Chunked {
+                chunk_rows,
+                chunk_cols,
+                chunks,
+                filters: data_hdr.filters.clone(),
+                cache: Mutex::new(Vec::new()),
+            }
+        }
         None => {
             return Err(malformed(format!(
                 "{name}: {series_path}/data missing data layout"
@@ -1613,6 +2142,7 @@ pub fn open_nwb(files: &FileSet, name: &str) -> Result<Box<dyn Reader>> {
             kind: ChannelKind::Signal,
             bids_status: None,
             bids_type: None,
+            coords: None,
         })
         .collect();
 
@@ -2095,6 +2625,287 @@ mod tests {
                 assert!((row[0] - s * 10e-6).abs() < 1e-12, "compressed={compressed} row {i}");
                 assert!((row[1] - (-s * 5e-6)).abs() < 1e-12, "compressed={compressed} row {i}");
             }
+        }
+    }
+
+    #[test]
+    fn nwb_reads_v4_fixed_array_chunked_electrical_series_and_trials() {
+        let mut h5 = MiniH5::new();
+        // 8 samples x 2 channels split into two filtered chunks of [4, 2] indexed by a Fixed Array (type 3).
+        let mut chunk_entries: Vec<(u64, u32)> = Vec::new();
+        for c_idx in 0..2 {
+            let mut raw = Vec::new();
+            for s in (c_idx * 4)..((c_idx + 1) * 4) {
+                let sv = s as i16;
+                raw.extend_from_slice(&(sv * 10).to_le_bytes());
+                raw.extend_from_slice(&(-sv * 5).to_le_bytes());
+            }
+            let z = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+            let off = h5.push_raw(&z);
+            chunk_entries.push((off, z.len() as u32));
+        }
+
+        // Write FADB (unpaged, filtered: 8-byte addr + 4-byte chunk_size + 4-byte filter_mask = 16 bytes/entry).
+        let mut fadb = Vec::new();
+        fadb.extend_from_slice(b"FADB");
+        fadb.push(0); // version
+        fadb.push(1); // client_id = filtered
+        let hdr_placeholder = fadb.len();
+        fadb.extend_from_slice(&0u64.to_le_bytes());
+        for (addr, sz) in &chunk_entries {
+            fadb.extend_from_slice(&addr.to_le_bytes());
+            fadb.extend_from_slice(&sz.to_le_bytes());
+            fadb.extend_from_slice(&0u32.to_le_bytes());
+        }
+        fadb.extend_from_slice(&0u32.to_le_bytes()); // checksum
+        let fadb_addr = h5.push_raw(&fadb);
+
+        let mut fahd = Vec::new();
+        fahd.extend_from_slice(b"FAHD");
+        fahd.push(0); // version
+        fahd.push(1); // client_id = filtered
+        fahd.push(16); // entry_size
+        fahd.push(4); // page_bits (16 >= 2 -> unpaged)
+        fahd.extend_from_slice(&2u64.to_le_bytes()); // max_nelmts
+        fahd.extend_from_slice(&fadb_addr.to_le_bytes());
+        fahd.extend_from_slice(&0u32.to_le_bytes()); // checksum
+        let fahd_addr = h5.push_raw(&fahd);
+        h5.buf[(fadb_addr as usize) + hdr_placeholder..(fadb_addr as usize) + hdr_placeholder + 8]
+            .copy_from_slice(&fahd_addr.to_le_bytes());
+
+        // Filter pipeline: deflate only (id=1).
+        let mut filt = vec![2u8, 1u8];
+        filt.extend_from_slice(&FILTER_DEFLATE.to_le_bytes());
+        filt.extend_from_slice(&0u16.to_le_bytes());
+        filt.extend_from_slice(&1u16.to_le_bytes());
+        filt.extend_from_slice(&6u32.to_le_bytes());
+
+        let mut layout = vec![4u8, 2u8, 0u8, 2u8, 4u8];
+        layout.extend_from_slice(&4u32.to_le_bytes());
+        layout.extend_from_slice(&2u32.to_le_bytes());
+        layout.push(3u8); // Fixed Array
+        layout.push(4u8); // page_bits
+        layout.extend_from_slice(&fahd_addr.to_le_bytes());
+
+        let data_addr = h5.push_ohdr_v2(&[
+            MiniH5::msg_dataspace(&[8, 2]),
+            (MSG_DATATYPE as u8, MiniH5::dtype_i16()),
+            (MSG_FILTER_PIPELINE as u8, filt),
+            (MSG_DATA_LAYOUT as u8, layout),
+            MiniH5::msg_attr_f64("conversion", 1e-6),
+            MiniH5::msg_attr_str("unit", "volts"),
+        ]);
+
+        let st_off = h5.push_raw(&0.0f64.to_le_bytes());
+        let st_addr = h5.push_ohdr_v2(&[
+            MiniH5::msg_dataspace(&[]),
+            (MSG_DATATYPE as u8, MiniH5::dtype_f64()),
+            MiniH5::msg_layout_contiguous(st_off, 8),
+            MiniH5::msg_attr_f64("rate", 500.0),
+        ]);
+        let es_addr = h5.push_ohdr_v2(&[
+            MiniH5::msg_attr_str("neurodata_type", "ElectricalSeries"),
+            MiniH5::msg_link("data", data_addr),
+            MiniH5::msg_link("starting_time", st_addr),
+        ]);
+        let acq_addr = h5.push_ohdr_v2(&[MiniH5::msg_link("ElectricalSeries", es_addr)]);
+
+        // /intervals/trials with Fixed-Array chunked start_time, stop_time, trial_type.
+        let make_fa_1d = |h5: &mut MiniH5, raw: &[u8], dtype: Vec<u8>, n: u64| -> u64 {
+            let data_off = h5.push_raw(raw);
+            let mut db = Vec::new();
+            db.extend_from_slice(b"FADB");
+            db.push(0);
+            db.push(0); // unfiltered
+            db.extend_from_slice(&0u64.to_le_bytes());
+            db.extend_from_slice(&data_off.to_le_bytes());
+            db.extend_from_slice(&0u32.to_le_bytes());
+            let db_addr = h5.push_raw(&db);
+            let mut hd = Vec::new();
+            hd.extend_from_slice(b"FAHD");
+            hd.push(0);
+            hd.push(0);
+            hd.push(8);
+            hd.push(4);
+            hd.extend_from_slice(&1u64.to_le_bytes());
+            hd.extend_from_slice(&db_addr.to_le_bytes());
+            hd.extend_from_slice(&0u32.to_le_bytes());
+            let hd_addr = h5.push_raw(&hd);
+            let mut lay = vec![4u8, 2u8, 0u8, 1u8, 4u8];
+            lay.extend_from_slice(&(n as u32).to_le_bytes());
+            lay.push(3u8);
+            lay.push(4u8);
+            lay.extend_from_slice(&hd_addr.to_le_bytes());
+            h5.push_ohdr_v2(&[
+                MiniH5::msg_dataspace(&[n]),
+                (MSG_DATATYPE as u8, dtype),
+                (MSG_DATA_LAYOUT as u8, lay),
+            ])
+        };
+        let starts: Vec<u8> = [1.0f64, 4.5f64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let stops: Vec<u8> = [2.5f64, 6.0f64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let start_ds = make_fa_1d(&mut h5, &starts, MiniH5::dtype_f64(), 2);
+        let stop_ds = make_fa_1d(&mut h5, &stops, MiniH5::dtype_f64(), 2);
+        let type_ds = make_fa_1d(&mut h5, b"stimAstimB", MiniH5::dtype_fixed_str(5), 2);
+        let trials_grp = h5.push_ohdr_v2(&[
+            MiniH5::msg_link("start_time", start_ds),
+            MiniH5::msg_link("stop_time", stop_ds),
+            MiniH5::msg_link("trial_type", type_ds),
+        ]);
+        let intervals_grp = h5.push_ohdr_v2(&[MiniH5::msg_link("trials", trials_grp)]);
+
+        let root_addr = h5.push_ohdr_v2(&[
+            MiniH5::msg_link("acquisition", acq_addr),
+            MiniH5::msg_link("intervals", intervals_grp),
+        ]);
+        let bytes = h5.finish(root_addr);
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "fa.nwb".to_string(),
+            Arc::new(MemorySource(bytes)) as Arc<dyn ByteSource>,
+        );
+        let set = FileSet {
+            primary: "fa.nwb".to_string(),
+            files,
+        };
+        let reader = open_nwb(&set, "fa.nwb").unwrap();
+        let rows = reader.read_rows(&[0, 1], 0, 8).unwrap();
+        for (s, row) in rows.iter().enumerate() {
+            assert!((row[0] - (s as f64) * 10e-6).abs() < 1e-12);
+            assert!((row[1] - (-(s as f64) * 5e-6)).abs() < 1e-12);
+        }
+        assert_eq!(reader.info().annotations.len(), 2);
+        assert_eq!(reader.info().annotations[0].label, "stimA");
+        assert!((reader.info().annotations[0].onset_s - 1.0).abs() < 1e-12);
+        assert!((reader.info().annotations[0].duration_s - 1.5).abs() < 1e-12);
+        assert_eq!(reader.info().annotations[1].label, "stimB");
+    }
+
+    #[test]
+    fn nwb_reads_v4_extensible_array_chunked_electrical_series() {
+        let mut h5 = MiniH5::new();
+        // 8 samples x 2 channels split into 4 unfiltered chunks of [2, 2]:
+        // chunk 0 in EAIB direct elements (idx_blk_elmts=1),
+        // chunk 1 in direct EADB (u=0, nelmts=1),
+        // chunks 2..3 in EASB super block (u=1, nelmts=2).
+        let mut chunk_addrs = Vec::new();
+        for c_idx in 0..4 {
+            let mut raw = Vec::new();
+            for s in (c_idx * 2)..((c_idx + 1) * 2) {
+                let sv = s as i16;
+                raw.extend_from_slice(&(sv * 10).to_le_bytes());
+                raw.extend_from_slice(&(-sv * 5).to_le_bytes());
+            }
+            chunk_addrs.push(h5.push_raw(&raw));
+        }
+
+        // max_nelmts_bits=4 -> arr_off_size=1; data_blk_min_elmts=1 (log2=0), sup_blk_min_data_ptrs=2 (log2=1):
+        // nsblks = 1 + 4 = 5; iblock_nsblks = 2; ndblk_addrs = 2*(2-1) = 2 (u=0: 1x1, u=1: 1x2 -> covers chunks 1, 2..3!)
+        // Place chunk 0 in EAIB, chunk 1 in dblk[0] (1 elmt), chunks 2..3 in dblk[1] (2 elmts).
+        let mut eadb0 = Vec::new();
+        eadb0.extend_from_slice(b"EADB");
+        eadb0.push(0); // version
+        eadb0.push(0); // unfiltered
+        eadb0.extend_from_slice(&0u64.to_le_bytes()); // hdr_addr
+        eadb0.push(1); // block_off (1 byte)
+        eadb0.extend_from_slice(&chunk_addrs[1].to_le_bytes());
+        eadb0.extend_from_slice(&0u32.to_le_bytes());
+        let eadb0_addr = h5.push_raw(&eadb0);
+
+        let mut eadb1 = Vec::new();
+        eadb1.extend_from_slice(b"EADB");
+        eadb1.push(0);
+        eadb1.push(0);
+        eadb1.extend_from_slice(&0u64.to_le_bytes());
+        eadb1.push(2);
+        eadb1.extend_from_slice(&chunk_addrs[2].to_le_bytes());
+        eadb1.extend_from_slice(&chunk_addrs[3].to_le_bytes());
+        eadb1.extend_from_slice(&0u32.to_le_bytes());
+        let eadb1_addr = h5.push_raw(&eadb1);
+
+        let mut eaib = Vec::new();
+        eaib.extend_from_slice(b"EAIB");
+        eaib.push(0);
+        eaib.push(0);
+        eaib.extend_from_slice(&0u64.to_le_bytes()); // hdr_addr
+        eaib.extend_from_slice(&chunk_addrs[0].to_le_bytes()); // 1 direct element
+        eaib.extend_from_slice(&eadb0_addr.to_le_bytes()); // dblk_addr[0]
+        eaib.extend_from_slice(&eadb1_addr.to_le_bytes()); // dblk_addr[1]
+        for _ in 0..3 {
+            // 3 unused superblock pointers (nsblks=5 - iblock_nsblks=2)
+            eaib.extend_from_slice(&UNDEF_ADDR_64.to_le_bytes());
+        }
+        eaib.extend_from_slice(&0u32.to_le_bytes());
+        let eaib_addr = h5.push_raw(&eaib);
+
+        let mut eahd = Vec::new();
+        eahd.extend_from_slice(b"EAHD");
+        eahd.push(0); // version
+        eahd.push(0); // client_id = unfiltered
+        eahd.push(8); // entry_size
+        eahd.push(4); // max_nelmts_bits
+        eahd.push(1); // idx_blk_elmts
+        eahd.push(1); // data_blk_min_elmts
+        eahd.push(2); // sup_blk_min_data_ptrs
+        eahd.push(4); // max_dblk_page_nelmts_bits
+        for _ in 0..6 {
+            eahd.extend_from_slice(&0u64.to_le_bytes());
+        }
+        eahd.extend_from_slice(&eaib_addr.to_le_bytes());
+        eahd.extend_from_slice(&0u32.to_le_bytes());
+        let eahd_addr = h5.push_raw(&eahd);
+
+        let mut layout = vec![4u8, 2u8, 0u8, 2u8, 4u8];
+        layout.extend_from_slice(&2u32.to_le_bytes());
+        layout.extend_from_slice(&2u32.to_le_bytes());
+        layout.push(4u8); // Extensible Array
+        layout.extend_from_slice(&[4, 1, 2, 1, 4]);
+        layout.extend_from_slice(&eahd_addr.to_le_bytes());
+
+        let data_addr = h5.push_ohdr_v2(&[
+            MiniH5::msg_dataspace(&[8, 2]),
+            (MSG_DATATYPE as u8, MiniH5::dtype_i16()),
+            (MSG_DATA_LAYOUT as u8, layout),
+            MiniH5::msg_attr_f64("conversion", 1e-6),
+            MiniH5::msg_attr_str("unit", "volts"),
+        ]);
+        let st_off = h5.push_raw(&0.0f64.to_le_bytes());
+        let st_addr = h5.push_ohdr_v2(&[
+            MiniH5::msg_dataspace(&[]),
+            (MSG_DATATYPE as u8, MiniH5::dtype_f64()),
+            MiniH5::msg_layout_contiguous(st_off, 8),
+            MiniH5::msg_attr_f64("rate", 500.0),
+        ]);
+        let es_addr = h5.push_ohdr_v2(&[
+            MiniH5::msg_attr_str("neurodata_type", "ElectricalSeries"),
+            MiniH5::msg_link("data", data_addr),
+            MiniH5::msg_link("starting_time", st_addr),
+        ]);
+        let acq_addr = h5.push_ohdr_v2(&[MiniH5::msg_link("ElectricalSeries", es_addr)]);
+        let root_addr = h5.push_ohdr_v2(&[MiniH5::msg_link("acquisition", acq_addr)]);
+        let bytes = h5.finish(root_addr);
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "ea.nwb".to_string(),
+            Arc::new(MemorySource(bytes)) as Arc<dyn ByteSource>,
+        );
+        let set = FileSet {
+            primary: "ea.nwb".to_string(),
+            files,
+        };
+        let reader = open_nwb(&set, "ea.nwb").unwrap();
+        let rows = reader.read_rows(&[0, 1], 0, 8).unwrap();
+        for (s, row) in rows.iter().enumerate() {
+            assert!((row[0] - (s as f64) * 10e-6).abs() < 1e-12, "row {s}");
+            assert!((row[1] - (-(s as f64) * 5e-6)).abs() < 1e-12, "row {s}");
         }
     }
 }

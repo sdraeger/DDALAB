@@ -213,9 +213,16 @@ fn tools(hipaa: bool) -> Vec<Value> {
                 "start": {"type": "number", "description": "Start time in seconds"},
                 "end": {"type": "number", "description": "End time in seconds"},
                 "wl": {"type": "integer", "minimum": 1, "description": "Window length in samples"},
+                "wl_s": {"type": "number", "exclusiveMinimum": 0, "description": "Window length in seconds (converted using recording rate)"},
                 "ws": {"type": "integer", "minimum": 1, "description": "Window step in samples"},
+                "ws_s": {"type": "number", "exclusiveMinimum": 0, "description": "Window step in seconds (converted using recording rate)"},
                 "delays": {"type": "array", "items": {"type": "integer", "minimum": 1}, "description": "Delays (tau) in samples"},
+                "delays_ms": {"type": "array", "items": {"type": "number", "minimum": 0}, "description": "Delays (tau) in milliseconds"},
                 "model": {"type": "array", "items": {"type": "integer"}, "description": "Model term indices, such as [1, 2, 10]"},
+                "highpass": {"type": "number", "exclusiveMinimum": 0, "description": "Zero-phase Butterworth highpass cutoff in Hz"},
+                "lowpass": {"type": "number", "exclusiveMinimum": 0, "description": "Zero-phase Butterworth lowpass cutoff in Hz"},
+                "notch": {"type": "number", "exclusiveMinimum": 0, "description": "Zero-phase power-line notch frequency in Hz (e.g. 50 or 60)"},
+                "device": {"type": "string", "description": "Compute device: cpu, gpu, gpu:N, cuda, or cuda:N"},
                 "ct_pairs": pairs("Channel pairs for CT, as analysis channel indices"),
                 "cd_pairs": pairs("Directed channel pairs for CD, as analysis channel indices"),
                 "sr": sr,
@@ -301,6 +308,32 @@ fn tools(hipaa: bool) -> Vec<Value> {
                 "model": {"type": "array", "items": {"type": "integer"}, "description": "Model term indices, such as [1, 2, 10]"},
                 "dm": {"type": "integer", "minimum": 1, "description": "Model dimension, default 4"},
                 "order": {"type": "integer", "minimum": 1, "description": "Polynomial order, default 4"},
+                "objective": {"type": "string", "enum": ["min-fit-error", "surrogate-gain", "contrast"], "description": "Delay selection objective, default min-fit-error"},
+                "contrast_start": {"type": "number", "description": "Contrast segment start time in seconds"},
+                "contrast_end": {"type": "number", "description": "Contrast segment end time in seconds"},
+                "highpass": {"type": "number", "exclusiveMinimum": 0, "description": "Zero-phase Butterworth highpass cutoff in Hz"},
+                "lowpass": {"type": "number", "exclusiveMinimum": 0, "description": "Zero-phase Butterworth lowpass cutoff in Hz"},
+                "notch": {"type": "number", "exclusiveMinimum": 0, "description": "Zero-phase power-line notch frequency in Hz"},
+                "sr": sr,
+                "reference": reference,
+                "electrodes": electrodes,
+            }, "required": ["file"]},
+            "annotations": read_only,
+        }),
+        json!({
+            "name": "check_quality",
+            "title": "Evaluate signal quality rules",
+            "description": "Evaluates HIPAA-safe signal quality metrics per channel (line-noise power ratio, flatline/clipping/impulse masked window counts) without returning raw samples or annotation text.",
+            "inputSchema": {"type": "object", "properties": {
+                "file": file,
+                "channels": indices("0-based analysis channel indices from inspect_recording"),
+                "start": {"type": "number", "description": "Start time in seconds"},
+                "end": {"type": "number", "description": "End time in seconds"},
+                "wl": {"type": "integer", "minimum": 1, "description": "Window length in samples"},
+                "ws": {"type": "integer", "minimum": 1, "description": "Window step in samples"},
+                "line_freq": {"type": "number", "exclusiveMinimum": 0, "description": "Power-line frequency in Hz (default 60)"},
+                "max_line_ratio": {"type": "number", "exclusiveMinimum": 0, "description": "Line/broadband exclusion threshold (default 0.10)"},
+                "min_std_ratio": {"type": "number", "exclusiveMinimum": 0, "description": "Flatline/saturation std ratio threshold (default 0.01)"},
                 "sr": sr,
                 "reference": reference,
                 "electrodes": electrodes,
@@ -345,6 +378,7 @@ fn call(name: &str, arguments: Value, hipaa: bool) -> Result<Value, String> {
         "classify" => classify(parse(arguments)?, hipaa),
         "predict" => predict(parse(arguments)?),
         "delay_landscape" => delay_landscape(parse(arguments)?),
+        "check_quality" => check_quality(parse(arguments)?),
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
@@ -460,9 +494,16 @@ struct RunTool {
     start: Option<f64>,
     end: Option<f64>,
     wl: Option<u32>,
+    wl_s: Option<f64>,
     ws: Option<u32>,
+    ws_s: Option<f64>,
     delays: Option<Vec<i32>>,
+    delays_ms: Option<Vec<f64>>,
     model: Option<Vec<i32>>,
+    highpass: Option<f64>,
+    lowpass: Option<f64>,
+    notch: Option<f64>,
+    device: Option<String>,
     ct_pairs: Option<Vec<[usize; 2]>>,
     cd_pairs: Option<Vec<[usize; 2]>>,
     sr: Option<f64>,
@@ -522,7 +563,24 @@ fn run(args: RunTool) -> Result<Value, String> {
     flag("electrodes", text(args.electrodes.map(|e| vec![e])));
     flag("wl", all(args.wl.map(|v| vec![i64::from(v)])));
     flag("ws", all(args.ws.map(|v| vec![i64::from(v)])));
-    for (name, value) in [("start", args.start), ("end", args.end), ("sr", args.sr)] {
+    flag(
+        "delays-ms",
+        text(
+            args.delays_ms
+                .map(|v| v.into_iter().map(|d| d.to_string()).collect()),
+        ),
+    );
+    flag("device", text(args.device.map(|d| vec![d])));
+    for (name, value) in [
+        ("start", args.start),
+        ("end", args.end),
+        ("sr", args.sr),
+        ("wl-s", args.wl_s),
+        ("ws-s", args.ws_s),
+        ("highpass", args.highpass),
+        ("lowpass", args.lowpass),
+        ("notch", args.notch),
+    ] {
         flag(name, text(value.map(|v| vec![v.to_string()])));
     }
     let run_args = match Cli::try_parse_from(&argv)
@@ -867,6 +925,12 @@ struct LandscapeTool {
     model: Option<Vec<i32>>,
     dm: Option<u32>,
     order: Option<u32>,
+    objective: Option<String>,
+    contrast_start: Option<f64>,
+    contrast_end: Option<f64>,
+    highpass: Option<f64>,
+    lowpass: Option<f64>,
+    notch: Option<f64>,
     sr: Option<f64>,
     reference: Option<String>,
     electrodes: Option<String>,
@@ -905,7 +969,17 @@ fn delay_landscape(args: LandscapeTool) -> Result<Value, String> {
     flag("delay-max", all(args.delay_max.map(|v| vec![i64::from(v)])));
     flag("dm", all(args.dm.map(|v| vec![i64::from(v)])));
     flag("order", all(args.order.map(|v| vec![i64::from(v)])));
-    for (name, value) in [("start", args.start), ("end", args.end), ("sr", args.sr)] {
+    flag("objective", one(args.objective));
+    for (name, value) in [
+        ("start", args.start),
+        ("end", args.end),
+        ("sr", args.sr),
+        ("contrast-start", args.contrast_start),
+        ("contrast-end", args.contrast_end),
+        ("highpass", args.highpass),
+        ("lowpass", args.lowpass),
+        ("notch", args.notch),
+    ] {
         flag(name, one(value.map(|v| v.to_string())));
     }
     flag("reference", one(args.reference));
@@ -925,11 +999,83 @@ fn delay_landscape(args: LandscapeTool) -> Result<Value, String> {
     };
     Ok(json!({
         "delays": result.delays,
+        "objective": result.objective,
         "best_pair": result.best_pair,
         "min_fit_error": round(result.min_fit_error, 6),
+        "best_score": result.best_score.map(|s| round(s, 6)),
         "windows": result.windows,
         "elapsed_ms": round(result.elapsed_ms, 4),
         "mean_fit_error": round_matrix(&result.mean_fit_error),
         "mean_q": round_matrix(&result.mean_q),
+        "score_matrix": result.score_matrix.as_deref().map(round_matrix),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QualityTool {
+    file: String,
+    channels: Option<Vec<usize>>,
+    start: Option<f64>,
+    end: Option<f64>,
+    wl: Option<u32>,
+    ws: Option<u32>,
+    line_freq: Option<f64>,
+    max_line_ratio: Option<f64>,
+    min_std_ratio: Option<f64>,
+    sr: Option<f64>,
+    reference: Option<String>,
+    electrodes: Option<String>,
+}
+
+fn check_quality(args: QualityTool) -> Result<Value, String> {
+    let mut argv = vec![
+        "ddalab".to_string(),
+        "quality".into(),
+        format!("--file={}", args.file),
+    ];
+    let mut flag = |name: &str, values: Vec<String>| {
+        argv.extend(values.iter().map(|value| format!("--{name}={value}")));
+    };
+    let one = |v: Option<String>| v.into_iter().collect::<Vec<_>>();
+    let all = |values: Option<Vec<i64>>| {
+        values
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+    };
+    flag(
+        "channels",
+        all(args
+            .channels
+            .map(|c| c.into_iter().map(|c| c as i64).collect())),
+    );
+    flag("wl", all(args.wl.map(|v| vec![i64::from(v)])));
+    flag("ws", all(args.ws.map(|v| vec![i64::from(v)])));
+    for (name, value) in [
+        ("start", args.start),
+        ("end", args.end),
+        ("line-freq", args.line_freq),
+        ("max-line-ratio", args.max_line_ratio),
+        ("min-std-ratio", args.min_std_ratio),
+        ("sr", args.sr),
+    ] {
+        flag(name, one(value.map(|v| v.to_string())));
+    }
+    flag("reference", one(args.reference));
+    flag("electrodes", one(args.electrodes));
+    let Command::Quality(quality_args) = Cli::try_parse_from(&argv)
+        .map_err(|e| e.render().to_string())?
+        .command
+    else {
+        unreachable!("argv names the quality command");
+    };
+    let report = super::quality::compute(&quality_args).map_err(|(_, message)| message)?;
+    Ok(json!({
+        "sample_rate_hz": report.sample_rate_hz,
+        "total_windows": report.total_windows,
+        "excluded_channels": report.excluded_channels,
+        "channels": report.channels,
     }))
 }

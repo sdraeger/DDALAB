@@ -18,7 +18,10 @@ use crate::engine::{
 };
 use crate::error::{DDAError, Result};
 use crate::io::{Reader, RecordingInfo};
-use crate::types::{CcdConditioningStrategy, DDARequest, DDAResult, TimeRange};
+use crate::preprocessing::{filtfilt_channel, settling_halo, validate_preprocessing, FilterSpec};
+use crate::types::{
+    CcdConditioningStrategy, DDARequest, DDAResult, PreprocessingOptions, TimeRange,
+};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -213,6 +216,41 @@ pub fn block_of(request: &DDARequest, rows_total: u64, w0: usize, w1: usize) -> 
     Ok(grid.block(w0, w1))
 }
 
+/// Reads `columns` for `block.row0..block.row1`, applying zero-phase filtering over a settling halo
+/// when preprocessing is active so block boundaries match a whole-recording pass.
+fn read_block_columns(
+    reader: &dyn Reader,
+    columns: &[usize],
+    block: &Block,
+    request: &DDARequest,
+) -> Result<Vec<Vec<f64>>> {
+    let spec = FilterSpec::from_options(&request.preprocessing_options);
+    let block_len = (block.row1 - block.row0) as usize;
+    if !spec.is_active() {
+        return reader.read_columns(columns, block.row0, block_len);
+    }
+    let rate = request
+        .sampling_rate
+        .unwrap_or(reader.info().sample_rate_hz);
+    validate_preprocessing(&request.preprocessing_options, Some(rate))?;
+    let halo = settling_halo(spec, rate) as u64;
+    let read_start = block.row0.saturating_sub(halo);
+    let read_end = block
+        .row1
+        .saturating_add(halo)
+        .min(reader.info().sample_count);
+    let mut col_data = reader.read_columns(columns, read_start, (read_end - read_start) as usize)?;
+    let trim_start = (block.row0 - read_start) as usize;
+    for ch in &mut col_data {
+        filtfilt_channel(ch, spec, rate);
+        if ch.len() >= trim_start + block_len {
+            ch.truncate(trim_start + block_len);
+            ch.drain(..trim_start);
+        }
+    }
+    Ok(col_data)
+}
+
 /// Runs the request's windows `block.w0..block.w1` on the analysis channels' rows `block.row0..block.row1`;
 /// `error_values` hold recording rows, as in a whole run.
 /// The progress callback numbers windows within the block.
@@ -220,6 +258,17 @@ pub fn run_block(
     reader: &dyn Reader,
     request: &DDARequest,
     block: &Block,
+    progress: Option<&mut dyn FnMut(&PureRustProgress)>,
+) -> Result<DDAResult> {
+    run_block_on_device(reader, request, block, ComputeDevice::Cpu, progress)
+}
+
+/// Like [`run_block`], executing basic regressions on `device` (CPU, GPU, or CUDA).
+pub fn run_block_on_device(
+    reader: &dyn Reader,
+    request: &DDARequest,
+    block: &Block,
+    device: ComputeDevice,
     progress: Option<&mut dyn FnMut(&PureRustProgress)>,
 ) -> Result<DDAResult> {
     let info = reader.info();
@@ -244,7 +293,8 @@ pub fn run_block(
     let (used, mut local) = localize(request, analysis.len());
     let columns: Vec<usize> = used.iter().map(|&i| analysis[i]).collect();
     let used_labels: Vec<String> = used.iter().map(|&i| labels[i].clone()).collect();
-    let col_data = reader.read_columns(&columns, block.row0, (block.row1 - block.row0) as usize)?;
+    let col_data = read_block_columns(reader, &columns, block, request)?;
+    local.preprocessing_options = PreprocessingOptions::default();
     let start = (grid.first_row(block.w0) - block.row0) as f64;
     local.time_range = TimeRange {
         start,
@@ -254,7 +304,7 @@ pub fn run_block(
         &local,
         col_data,
         Some(&used_labels),
-        ComputeDevice::Cpu,
+        device,
         progress,
     )?;
     result.channels = labels;
@@ -385,7 +435,16 @@ impl GpuBlockJob {
         let (used, mut local) = localize(request, analysis.len());
         let columns: Vec<usize> = used.iter().map(|&i| analysis[i]).collect();
         let used_labels: Vec<String> = used.iter().map(|&i| labels[i].clone()).collect();
-        let rows = reader.read_rows(&columns, block.row0, (block.row1 - block.row0) as usize)?;
+        let col_data = read_block_columns(reader, &columns, block, request)?;
+        let n_rows = (block.row1 - block.row0) as usize;
+        let n_cols = col_data.len();
+        let mut rows = vec![vec![0.0_f64; n_cols]; n_rows];
+        for (c, col) in col_data.iter().enumerate() {
+            for (r, &v) in col.iter().enumerate() {
+                rows[r][c] = v;
+            }
+        }
+        local.preprocessing_options = PreprocessingOptions::default();
         let start = (grid.first_row(block.w0) - block.row0) as f64;
         local.time_range = TimeRange {
             start,
@@ -642,5 +701,77 @@ mod gpu_tests {
             .unwrap()
             .remove(0);
         assert!(GpuBlockJob::prepare(&*reader, &req, &block).unwrap().is_none());
+    }
+
+    #[test]
+    fn filtered_gpu_block_matches_cpu_and_differs_from_unfiltered() {
+        let reader = recording(4096);
+        let unfiltered = request(&["ST", "CT"]);
+        let mut filtered = request(&["ST", "CT"]);
+        filtered.sampling_rate = Some(256.0);
+        filtered.preprocessing_options = PreprocessingOptions {
+            highpass: Some(2.0),
+            lowpass: Some(30.0),
+            notch: Some(60.0),
+        };
+        agrees(recording(4096), filtered.clone());
+
+        let block = plan_blocks(&filtered, reader.info(), usize::MAX)
+            .unwrap()
+            .remove(0);
+        let raw_cpu = run_block(&*reader, &unfiltered, &block, None).unwrap();
+        let (job, plan, data) = GpuBlockJob::prepare(&*reader, &filtered, &block)
+            .unwrap()
+            .expect("filtered basic block");
+        let filt_gpu = job.finish(&gpu_sums_reference(&plan, &data)).unwrap();
+        let max_diff = raw_cpu.q_matrix[0]
+            .iter()
+            .zip(&filt_gpu.q_matrix[0])
+            .filter(|(a, b)| a.is_finite() && b.is_finite())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff > 1e-3,
+            "filtered GPU output should differ from unfiltered output, max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn filtered_multi_block_matches_whole_run() {
+        let reader = recording(4096);
+        let mut req = request(&["ST"]);
+        req.sampling_rate = Some(256.0);
+        req.preprocessing_options = PreprocessingOptions {
+            highpass: Some(3.0),
+            lowpass: Some(30.0),
+            notch: Some(60.0),
+        };
+        let whole_block = plan_blocks(&req, reader.info(), usize::MAX)
+            .unwrap()
+            .remove(0);
+        let whole = run_block(&*reader, &req, &whole_block, None).unwrap();
+
+        // Force multiple blocks (~12 windows each) and check halo eliminates boundary transients.
+        let small_blocks = plan_blocks(&req, reader.info(), 24 * 1024).unwrap();
+        assert!(small_blocks.len() >= 2, "expected multiple blocks");
+        let parts: Vec<DDAResult> = small_blocks
+            .iter()
+            .map(|b| run_block(&*reader, &req, b, None).unwrap())
+            .collect();
+        let merged = merge_blocks(parts).unwrap();
+
+        assert_eq!(whole.q_matrix.len(), merged.q_matrix.len());
+        for (row_w, row_m) in whole.q_matrix.iter().zip(&merged.q_matrix) {
+            assert_eq!(row_w.len(), row_m.len());
+            for (w, (a, b)) in row_w.iter().zip(row_m).enumerate() {
+                assert_eq!(a.is_nan(), b.is_nan(), "window {w}");
+                if a.is_finite() {
+                    assert!(
+                        (a - b).abs() <= 1e-5 * a.abs().max(1.0),
+                        "filtered block boundary drift at window {w}: whole={a} vs merged={b}"
+                    );
+                }
+            }
+        }
     }
 }

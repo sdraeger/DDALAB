@@ -1,6 +1,6 @@
 use super::open;
 use crate::blocks::{
-    check_block_support, merge_blocks, plan_blocks, run_block, validate_request, Block,
+    check_block_support, merge_blocks, plan_blocks, run_block_on_device, validate_request, Block,
 };
 use crate::cli::args::{RangeArgs, RunArgs};
 use crate::cli::dda_params::PhysicalTiming;
@@ -207,7 +207,7 @@ pub fn analyze_open(job: Job, files: &FileSet, reader: &dyn Reader) -> Result<An
     let bundle = job.bundle.as_deref();
     let mut sink;
     let windows;
-    if job.device == ComputeDevice::Cpu && check_block_support(&request).is_ok() {
+    if check_block_support(&request).is_ok() {
         let budget = usize::try_from(job.block_mb.saturating_mul(1 << 20)).unwrap_or(usize::MAX);
         let blocks = plan_blocks(&request, info, budget).map_err(execution)?;
         windows = blocks.last().map_or(0, |block| block.w1);
@@ -215,7 +215,8 @@ pub fn analyze_open(job: Job, files: &FileSet, reader: &dyn Reader) -> Result<An
         for block in &blocks {
             let mut on_progress = |p: &PureRustProgress| report(block.w0 + p.window_index, windows);
             let part =
-                run_block(reader, &request, block, Some(&mut on_progress)).map_err(execution)?;
+                run_block_on_device(reader, &request, block, job.device, Some(&mut on_progress))
+                    .map_err(execution)?;
             sink.add(block, part)?;
         }
     } else {

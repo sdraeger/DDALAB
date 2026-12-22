@@ -126,6 +126,21 @@ pub fn with_reference(
                 .any(|&(a, _)| info.channels[analysis[a]].is_bad())
                 .then(|| "bad".to_string()),
             bids_type: info.channels[analysis[terms[0].0]].bids_type.clone(),
+            coords: if terms.len() == 2 {
+                match (
+                    info.channels[analysis[terms[0].0]].coords,
+                    info.channels[analysis[terms[1].0]].coords,
+                ) {
+                    (Some(a), Some(b)) => Some([
+                        0.5 * (a[0] + b[0]),
+                        0.5 * (a[1] + b[1]),
+                        0.5 * (a[2] + b[2]),
+                    ]),
+                    (c, _) => c,
+                }
+            } else {
+                info.channels[analysis[terms[0].0]].coords
+            },
         })
         .collect();
     let mut columns: Vec<Column> = derived

@@ -10,10 +10,13 @@ use crate::cli::{input_error, Failure};
 use crate::engine::run_request_on_matrix;
 use crate::io::{open_matrix, with_reference, FileSet, Reference};
 use crate::lsl::{Inlet, Outlet};
+use crate::preprocessing::{validate_preprocessing, CausalBiquadCascade, FilterSpec};
 use crate::types::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufWriter, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tungstenite::{Message, WebSocket};
 
@@ -249,7 +252,15 @@ fn stream(args: &StreamArgs) -> Result<(), String> {
             info.name
         ));
     }
+    let pre_opts = PreprocessingOptions {
+        highpass: args.highpass,
+        lowpass: args.lowpass,
+        notch: args.notch,
+    };
+    validate_preprocessing(&pre_opts, Some(rate)).map_err(|e| e.to_string())?;
+    let filter_spec = FilterSpec::from_options(&pre_opts);
     let (labels, terms) = montage(&info.channels, reference.as_ref())?;
+    let mut online_filter = CausalBiquadCascade::new(labels.len(), filter_spec, rate);
     let need = rows_needed(args, labels.len())?;
     // The classifier reads its own channels, by label, from the derived ones.
     let classify = model
@@ -338,57 +349,191 @@ fn stream(args: &StreamArgs) -> Result<(), String> {
         eprintln!("Serving the web app at ws://127.0.0.1:{port}/?token={token}");
     }
 
+    let mut sample_writer = if let Some(dir) = &args.record {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create record dir '{dir}': {e}"))?;
+        let meta = json!({
+            "name": info.name,
+            "kind": info.kind,
+            "channels": labels,
+            "sample_rate_hz": rate,
+            "variants": rows_of,
+            "filter": {
+                "highpass": args.highpass,
+                "lowpass": args.lowpass,
+                "notch": args.notch,
+            },
+        });
+        std::fs::write(
+            Path::new(dir).join("stream_meta.json"),
+            serde_json::to_string_pretty(&meta).unwrap_or_default(),
+        )
+        .map_err(|e| format!("failed to write stream_meta.json: {e}"))?;
+        let file = std::fs::File::create(Path::new(dir).join("samples.csv"))
+            .map_err(|e| format!("failed to create samples.csv: {e}"))?;
+        let mut w = BufWriter::new(file);
+        let mut header_line = String::from("t_s");
+        for lbl in &labels {
+            header_line.push(',');
+            header_line.push_str(&lbl.replace(',', "_"));
+        }
+        header_line.push('\n');
+        w.write_all(header_line.as_bytes())
+            .map_err(|e| format!("failed to write samples.csv header: {e}"))?;
+        Some(w)
+    } else {
+        None
+    };
+
+    let result_log_path = args
+        .record
+        .as_ref()
+        .map(|dir| Path::new(dir).join("results.jsonl"));
+
+    enum ComputeJob {
+        Dda { t: f64, window: Vec<Vec<f64>> },
+        Classify { t: f64, segment: Vec<Vec<f64>> },
+    }
+
+    // Decouple LSL ingestion from DDA/LDA computation via a bounded queue so high-rate
+    // streams never stall `inlet.pull` while a heavy window is computing.
+    let dda_req = request(args, labels.len(), need)?;
+    let quiet = args.quiet;
+    let worker_labels = labels.clone();
+    let worker_clients = clients.clone();
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<ComputeJob>(8);
+    let worker = std::thread::spawn(move || -> Result<(), String> {
+        let mut res_writer = match result_log_path {
+            Some(path) => Some(BufWriter::new(
+                std::fs::File::create(&path)
+                    .map_err(|e| format!("failed to create '{}': {e}", path.display()))?,
+            )),
+            None => None,
+        };
+        for job in job_rx {
+            match job {
+                ComputeJob::Dda { t, window } => {
+                    let result = run_request_on_matrix(&dda_req, &window, Some(&worker_labels))
+                        .map_err(|e| e.to_string())?;
+                    let mut variants = BTreeMap::new();
+                    for v in result.variant_results.iter().flatten() {
+                        let values: Vec<f64> = v
+                            .q_matrix
+                            .iter()
+                            .map(|r| r.last().copied().unwrap_or(f64::NAN))
+                            .collect();
+                        if let Some(outlet) = outlets.get(&v.variant_id) {
+                            outlet.push(&values).map_err(|e| e.to_string())?;
+                        }
+                        variants.insert(v.variant_id.clone(), values);
+                    }
+                    let message = json!({ "type": "dda", "t": t, "variants": variants });
+                    let serialized = message.to_string();
+                    if !quiet {
+                        println!("{serialized}");
+                    }
+                    if let Some(w) = &mut res_writer {
+                        let _ = writeln!(w, "{serialized}");
+                        let _ = w.flush();
+                    }
+                    worker_clients.send(Message::text(serialized));
+                }
+                ComputeJob::Classify { t, segment } => {
+                    if let Some((model, _)) = &classify {
+                        let (class, scores) =
+                            model.classify(&segment).map_err(|e| e.to_string())?;
+                        if let Some(outlet) = &class_outlet {
+                            outlet.push_text(&class).map_err(|e| e.to_string())?;
+                        }
+                        let message =
+                            json!({ "type": "class", "t": t, "class": class, "scores": scores });
+                        let serialized = message.to_string();
+                        if !quiet {
+                            println!("{serialized}");
+                        }
+                        if let Some(w) = &mut res_writer {
+                            let _ = writeln!(w, "{serialized}");
+                            let _ = w.flush();
+                        }
+                        worker_clients.send(Message::text(serialized));
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+
+    let classify_columns: Option<Vec<usize>> = args
+        .classify
+        .as_deref()
+        .map(|path| -> Result<Vec<usize>, String> {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            let value: Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+            let m: ClassifierModel =
+                serde_json::from_value(value.get("model").cloned().unwrap_or(value))
+                    .map_err(|e| format!("{path}: {e}"))?;
+            m.channels
+                .iter()
+                .map(|c| {
+                    labels
+                        .iter()
+                        .position(|l| l == c)
+                        .ok_or_else(|| format!("the stream has no channel {c} the model reads"))
+                })
+                .collect()
+        })
+        .transpose()?;
+
     let width = info.channels.len().max(1);
     let mut chunk = vec![0.0; width * 1024];
     let mut buffer: VecDeque<Vec<f64>> = VecDeque::with_capacity(keep + 1024);
     let (mut seen, mut since_dda, mut since_class) = (0usize, 0usize, 0usize);
+    let mut dropped_jobs = 0usize;
     let every_rows = ((args.every * rate).round() as usize).max(1);
-    loop {
-        let rows = inlet.pull(&mut chunk, 1.0).map_err(|e| e.to_string())?;
+    let loop_result: Result<(), String> = loop {
+        let rows = match inlet.pull(&mut chunk, 1.0) {
+            Ok(n) => n,
+            Err(e) => break Err(e.to_string()),
+        };
         let mut fresh = Vec::with_capacity(rows * labels.len());
         for row in chunk[..rows * width].chunks(width) {
-            let derived: Vec<f64> = terms
+            let mut derived: Vec<f64> = terms
                 .iter()
                 .map(|t| t.iter().map(|&(i, w)| w * row[i]).sum())
                 .collect();
+            if online_filter.is_active() {
+                online_filter.process_row(&mut derived);
+            }
             fresh.extend(derived.iter().map(|&v| v as f32));
+            seen += 1;
+            let t = seen as f64 / rate;
+            if let Some(w) = &mut sample_writer {
+                let _ = write!(w, "{t:.6}");
+                for &v in &derived {
+                    let _ = write!(w, ",{v:.6e}");
+                }
+                let _ = writeln!(w);
+            }
             buffer.push_back(derived);
             if buffer.len() > keep {
                 buffer.pop_front();
             }
-            seen += 1;
             since_dda += 1;
             since_class += 1;
-            let t = seen as f64 / rate;
             if since_dda >= args.ws as usize && buffer.len() >= need {
                 since_dda = 0;
                 let window: Vec<Vec<f64>> =
                     buffer.iter().skip(buffer.len() - need).cloned().collect();
-                let result = run_request_on_matrix(
-                    &request(args, labels.len(), need)?,
-                    &window,
-                    Some(&labels),
-                )
-                .map_err(|e| e.to_string())?;
-                let mut variants = BTreeMap::new();
-                for v in result.variant_results.iter().flatten() {
-                    let values: Vec<f64> = v
-                        .q_matrix
-                        .iter()
-                        .map(|r| r.last().copied().unwrap_or(f64::NAN))
-                        .collect();
-                    if let Some(outlet) = outlets.get(&v.variant_id) {
-                        outlet.push(&values).map_err(|e| e.to_string())?;
+                if job_tx.try_send(ComputeJob::Dda { t, window }).is_err() {
+                    dropped_jobs += 1;
+                    if dropped_jobs == 1 || dropped_jobs.is_multiple_of(50) {
+                        eprintln!(
+                            "Warning: live DDA compute fell behind ({dropped_jobs} window(s) skipped to preserve stream ingestion)"
+                        );
                     }
-                    variants.insert(v.variant_id.clone(), values);
                 }
-                let message = json!({ "type": "dda", "t": t, "variants": variants });
-                if !args.quiet {
-                    println!("{message}");
-                }
-                clients.send(Message::text(message.to_string()));
             }
-            if let Some((model, columns)) = &classify {
+            if let Some(columns) = &classify_columns {
                 if since_class >= every_rows && buffer.len() >= segment_rows {
                     since_class = 0;
                     let segment: Vec<Vec<f64>> = buffer
@@ -396,16 +541,7 @@ fn stream(args: &StreamArgs) -> Result<(), String> {
                         .skip(buffer.len() - segment_rows)
                         .map(|r| columns.iter().map(|&c| r[c]).collect())
                         .collect();
-                    let (class, scores) = model.classify(&segment).map_err(|e| e.to_string())?;
-                    if let Some(outlet) = &class_outlet {
-                        outlet.push_text(&class).map_err(|e| e.to_string())?;
-                    }
-                    let message =
-                        json!({ "type": "class", "t": t, "class": class, "scores": scores });
-                    if !args.quiet {
-                        println!("{message}");
-                    }
-                    clients.send(Message::text(message.to_string()));
+                    let _ = job_tx.try_send(ComputeJob::Classify { t, segment });
                 }
             }
         }
@@ -419,7 +555,15 @@ fn stream(args: &StreamArgs) -> Result<(), String> {
             ));
         }
         if args.duration.is_some_and(|d| seen as f64 / rate >= d) {
-            return Ok(());
+            break Ok(());
         }
+    };
+    if let Some(mut w) = sample_writer {
+        let _ = w.flush();
     }
+    drop(job_tx);
+    let worker_result = worker
+        .join()
+        .map_err(|_| "live stream compute thread panicked".to_string())?;
+    loop_result.and(worker_result)
 }

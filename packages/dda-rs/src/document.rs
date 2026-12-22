@@ -31,6 +31,9 @@ pub struct ResultDocument {
     pub diagnostics: Vec<String>,
     pub window_centers_seconds: Vec<f64>,
     pub variants: Vec<VariantDocument>,
+    /// Optional 3D coordinates `[x, y, z]` by analysis channel label (from `*_electrodes.tsv` or FIFF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_coords: Option<BTreeMap<String, [f64; 3]>>,
     pub reproduction: Reproduction,
 }
 
@@ -349,6 +352,14 @@ fn skeleton(
         compute_device,
     } = provenance;
     let path = Path::new(&request.file_path);
+    let coords_map: BTreeMap<String, [f64; 3]> = info
+        .analysis_channels()
+        .into_iter()
+        .filter_map(|c| {
+            let ch = &info.channels[c];
+            ch.coords.map(|xyz| (ch.label.clone(), xyz))
+        })
+        .collect();
     ResultDocument {
         schema: SCHEMA.to_string(),
         id,
@@ -361,6 +372,7 @@ fn skeleton(
         diagnostics: warnings(info),
         window_centers_seconds: window_centers(info, request, windows),
         variants: Vec::new(),
+        channel_coords: (!coords_map.is_empty()).then_some(coords_map),
         reproduction: reproduction(request, info, plan, input_sha256, compute_device),
     }
 }

@@ -32,6 +32,9 @@ pub struct ChannelInfo {
     pub kind: ChannelKind,
     pub bids_status: Option<String>,
     pub bids_type: Option<String>,
+    /// Optional 3D sensor/electrode coordinates `[x, y, z]` (from BIDS `*_electrodes.tsv` or FIFF `FIFF_CH_INFO`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coords: Option<[f64; 3]>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

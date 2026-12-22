@@ -267,18 +267,18 @@ fn sidecars_next_to_a_file_on_disk_are_applied() {
 }
 
 #[test]
-fn discover_finds_ieeg_and_eeg_only() {
+fn discover_finds_ieeg_eeg_and_meg_only() {
     let dir = tempfile::tempdir().unwrap();
     let found = [
         "sub-01/ses-1/ieeg/sub-01_ses-1_task-a_ieeg.edf",
         "sub-01/eeg/sub-01_task-b_eeg.vhdr",
         "sub-02/eeg/sub-02_task-b_eeg.bdf",
         "sub-02/eeg/sub-02_task-c_eeg.EDF",
+        "sub-02/meg/sub-02_task-b_meg.fif",
         "sub-03/eeg/sub-03_task-c_eeg.fif",
         "sub-03/ieeg/sub-03_task-c_ieeg.nwb",
     ];
     let skipped = [
-        "sub-02/meg/sub-02_task-b_meg.fif",
         "sub-02/eeg/sub-02_task-b_eeg.json",
         "sub-02/eeg/sub-02_task-b_eeg.eeg",
         "sub-02/eeg/sub-02_task-b_eeg.vmrk",

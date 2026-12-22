@@ -192,6 +192,15 @@ fn parse_ch_info(buf: &[u8], sfreq: f64) -> Result<ChannelInfo> {
     let kind_code = read_be_i32(&buf[8..12]);
     let range = read_be_f32(&buf[12..16]) as f64;
     let cal = read_be_f32(&buf[16..20]) as f64;
+    // FIFF_CH_INFO `loc[0..3]` holds sensor position r0 = [x, y, z] in meters at bytes 24..36.
+    let rx = read_be_f32(&buf[24..28]) as f64;
+    let ry = read_be_f32(&buf[28..32]) as f64;
+    let rz = read_be_f32(&buf[32..36]) as f64;
+    let coords = (rx.is_finite()
+        && ry.is_finite()
+        && rz.is_finite()
+        && (rx * rx + ry * ry + rz * rz) > 0.0)
+        .then_some([rx, ry, rz]);
     let unit_code = read_be_i32(&buf[72..76]);
     let unit_mul = read_be_i32(&buf[76..80]);
     let name_bytes = &buf[80..96];
@@ -222,6 +231,7 @@ fn parse_ch_info(buf: &[u8], sfreq: f64) -> Result<ChannelInfo> {
         kind,
         bids_status: None,
         bids_type: None,
+        coords,
     })
 }
 
@@ -480,6 +490,7 @@ pub fn open_fiff(files: &FileSet, name: &str) -> Result<Box<dyn Reader>> {
                 kind: ChannelKind::Signal,
                 bids_status: None,
                 bids_type: None,
+                coords: None,
             });
         }
     } else {

@@ -306,6 +306,48 @@ fn classify_arrays(
     serde_json::to_string(&report).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
+/// Classifies a list of `(channels, samples)` NumPy arrays in-process using a trained `ClassifierModel` JSON
+/// (or full `ClassifyReport` JSON containing `"model"`), with zero temporary files.
+#[pyfunction]
+#[pyo3(signature = (model_json, segments))]
+fn predict_arrays(
+    py: Python<'_>,
+    model_json: &str,
+    segments: Vec<PyReadonlyArray2<'_, f64>>,
+) -> PyResult<String> {
+    let val: serde_json::Value = serde_json::from_str(model_json)
+        .map_err(|e| PyValueError::new_err(format!("invalid model JSON: {e}")))?;
+    let model_val = val.get("model").unwrap_or(&val);
+    let model: dda_rs::classify::ClassifierModel = serde_json::from_value(model_val.clone())
+        .map_err(|e| PyValueError::new_err(format!("invalid ClassifierModel JSON: {e}")))?;
+    let mut segment_rows = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let arr = seg.as_array();
+        let (channels, samples) = arr.dim();
+        let rows: Vec<Vec<f64>> = py.detach(|| {
+            (0..samples)
+                .map(|s| (0..channels).map(|c| arr[[c, s]]).collect())
+                .collect()
+        });
+        segment_rows.push(rows);
+    }
+    let preds: Vec<serde_json::Value> = py
+        .detach(|| {
+            segment_rows
+                .iter()
+                .map(|rows| {
+                    let (label, scores) = model.classify(rows)?;
+                    Ok::<_, dda_rs::DDAError>(serde_json::json!({
+                        "label": label,
+                        "scores": scores,
+                    }))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    serde_json::to_string(&preds).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -315,6 +357,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(quality, m)?)?;
     m.add_function(wrap_pyfunction!(delay_landscape, m)?)?;
     m.add_function(wrap_pyfunction!(classify_arrays, m)?)?;
+    m.add_function(wrap_pyfunction!(predict_arrays, m)?)?;
     m.add_class::<Analysis>()?;
     Ok(())
 }

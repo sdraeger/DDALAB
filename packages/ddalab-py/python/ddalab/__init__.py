@@ -35,7 +35,10 @@ __all__ = [
     "classify",
     "classify_arrays",
     "delay_landscape",
+    "detect",
+    "group",
     "predict",
+    "predict_arrays",
     "quality",
     "read",
     "run",
@@ -162,6 +165,51 @@ class Result:
     def to_xarray(self, variant: Optional[str] = None) -> Any:
         """Returns a labeled `xarray.Dataset` for `variant` (or the sole variant). Requires `xarray`."""
         return self._resolve_variant(variant).to_xarray(self.window_centers)
+
+    def to_mne(self, variant: Optional[str] = None, *, metric: str = "q") -> Any:
+        """Returns this result's variant time series as an `mne.io.RawArray`.
+
+        Sets channel names from `row_labels`, derives `sfreq` from `window_centers`, and attaches an MNE
+        `DigMontage` whenever 3D `channel_coords` are present in the result document. Requires optional `mne`.
+        """
+        try:
+            import mne
+        except ImportError as exc:
+            raise ImportError("mne is required for to_mne(); install it with `pip install mne`") from exc
+        import numpy as np
+
+        var = self._resolve_variant(variant)
+        if metric == "q":
+            values = np.asarray(var.q, dtype=np.float64)
+        elif metric == "fit_error":
+            if var.fit_error is None:
+                raise ValueError(f"variant {var.id!r} has no fit_error array")
+            values = np.asarray(var.fit_error, dtype=np.float64)
+        else:
+            raise ValueError(f"unknown metric {metric!r}: expected 'q' or 'fit_error'")
+
+        centers = np.asarray(self.window_centers, dtype=np.float64)
+        if centers.size >= 2:
+            dt = float(np.median(np.diff(centers)))
+            sfreq = 1.0 / dt if dt > 0 else 1.0
+        else:
+            sfreq = 1.0
+
+        ch_names = [str(lbl) for lbl in var.row_labels]
+        info = mne.create_info(ch_names=ch_names, sfreq=sfreq, ch_types="misc")
+        raw = mne.io.RawArray(values, info, verbose=False)
+
+        coords = self.document.get("channel_coords")
+        if isinstance(coords, dict):
+            ch_pos = {}
+            for name in ch_names:
+                xyz = coords.get(name)
+                if isinstance(xyz, (list, tuple)) and len(xyz) == 3:
+                    ch_pos[name] = np.asarray(xyz, dtype=np.float64)
+            if ch_pos:
+                montage = mne.channels.make_dig_montage(ch_pos=ch_pos, coord_frame="head")
+                raw.set_montage(montage, on_missing="ignore", verbose=False)
+        return raw
 
     def __repr__(self) -> str:
         shapes = ", ".join(f"{k} {v.q.shape}" for k, v in self.variants.items())
@@ -409,15 +457,82 @@ def classify(
     return _command(argv)
 
 
+def _extract_epochs_data(source: Any) -> "tuple[list[np.ndarray], list[str], Optional[list[str]]]":
+    """Extracts `(segments, ch_names, labels)` from an MNE `Epochs` object."""
+    import numpy as np
+
+    arr = np.asarray(source.get_data(), dtype=np.float64)
+    if arr.ndim != 3:
+        raise ValueError(f"expected 3D Epochs data (n_epochs, n_channels, n_times), got shape {arr.shape}")
+    ch_names = list(getattr(source, "ch_names", [f"ch{i}" for i in range(arr.shape[1])]))
+    labels: Optional[list[str]] = None
+    events = getattr(source, "events", None)
+    event_id = getattr(source, "event_id", None)
+    if events is not None and isinstance(event_id, dict):
+        code_to_name = {int(code): str(name) for name, code in event_id.items()}
+        labels = [code_to_name.get(int(row[2]), str(int(row[2]))) for row in events]
+    return [np.ascontiguousarray(arr[i], dtype=np.float64) for i in range(arr.shape[0])], ch_names, labels
+
+
+def predict_arrays(
+    model: Union[dict, PathLike],
+    segments: Any,
+) -> list:
+    """Classifies in-memory `(channels, samples)` arrays or an MNE `Epochs` object directly in-process via PyO3.
+
+    `segments` may be an MNE `Epochs`, a 3D array `(n_segments, n_channels, n_samples)`, a single 2D array
+    `(n_channels, n_samples)`, or a sequence of 2D arrays.
+    """
+    import numpy as np
+
+    if isinstance(model, (str, os.PathLike)):
+        with open(os.fspath(model), "r", encoding="utf-8") as f:
+            model_json = f.read()
+    else:
+        model_json = json.dumps(model)
+
+    if hasattr(segments, "get_data") and hasattr(segments, "events"):
+        arrays, _, _ = _extract_epochs_data(segments)
+    elif isinstance(segments, np.ndarray):
+        if segments.ndim == 2:
+            arrays = [np.ascontiguousarray(segments, dtype=np.float64)]
+        elif segments.ndim == 3:
+            arrays = [np.ascontiguousarray(segments[i], dtype=np.float64) for i in range(segments.shape[0])]
+        else:
+            raise ValueError(f"expected 2D or 3D NumPy array, got ndim={segments.ndim}")
+    else:
+        arrays = [np.ascontiguousarray(s, dtype=np.float64) for s in segments]
+
+    if not arrays:
+        return []
+    return json.loads(_core.predict_arrays(model_json, arrays))
+
+
 def predict(
     model: Union[dict, PathLike],
-    files: Sequence[PathLike],
+    files: Any,
     *,
     segment: Optional[float] = None,
     sfreq: Optional[float] = None,
-) -> dict:
-    """Classifies `files` segment by segment with `model` (a `classify` report, its `model`, or a path to either), as
-    `ddalab predict` does: each file's class by majority, its votes and every segment's class and scores."""
+) -> Any:
+    """Classifies recording paths, in-memory NumPy arrays, or MNE `Epochs` with `model`.
+
+    When `files` is an MNE `Epochs`, a NumPy array, or a sequence of arrays, runs zero-disk in-process
+    prediction via `predict_arrays()`. For file paths, runs `ddalab predict` segment by segment.
+    """
+    if hasattr(files, "get_data") and hasattr(files, "events"):
+        return predict_arrays(model, files)
+    if not isinstance(files, (str, os.PathLike)):
+        try:
+            import numpy as np
+
+            if isinstance(files, np.ndarray):
+                return predict_arrays(model, files)
+            if isinstance(files, (list, tuple)) and files and not isinstance(files[0], (str, os.PathLike)):
+                return predict_arrays(model, files)
+        except ImportError:
+            pass
+
     import tempfile
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -433,6 +548,96 @@ def predict(
         if sfreq is not None:
             argv += ["--sr", str(sfreq)]
         return _command(argv)
+
+
+def group(
+    *,
+    manifest: Optional[PathLike] = None,
+    results: Optional[Sequence[PathLike]] = None,
+    participants: Optional[PathLike] = None,
+    group_col: Optional[str] = None,
+    roi_map: Optional[PathLike] = None,
+    variant: str = "ST",
+    metric: str = "q",
+    event: Optional[str] = None,
+    event_pre_s: float = 0.0,
+    event_post_s: float = 2.0,
+    permutations: int = 1000,
+    seed: int = 0xDD41AB01,
+    csv: Optional[PathLike] = None,
+) -> dict:
+    """Computes multi-subject group statistics joining DDALAB results, participants.tsv, and optional ROI maps."""
+    argv = [
+        "group",
+        "--variant",
+        variant,
+        "--metric",
+        metric,
+        "--event-pre-s",
+        str(event_pre_s),
+        "--event-post-s",
+        str(event_post_s),
+        "--permutations",
+        str(permutations),
+        "--seed",
+        str(seed),
+    ]
+    if manifest is not None:
+        argv += ["--manifest", os.fspath(manifest)]
+    if results is not None:
+        argv += ["--results", *map(os.fspath, results)]
+    if participants is not None:
+        argv += ["--participants", os.fspath(participants)]
+    if group_col is not None:
+        argv += ["--group-col", group_col]
+    if roi_map is not None:
+        argv += ["--roi-map", os.fspath(roi_map)]
+    if event is not None:
+        argv += ["--event", event]
+    if csv is not None:
+        argv += ["--csv", os.fspath(csv)]
+    return _command(argv)
+
+
+def detect(
+    file: PathLike,
+    *,
+    channels: Optional[Sequence[int]] = None,
+    wl: Optional[int] = None,
+    wl_s: Optional[float] = None,
+    ws: Optional[int] = None,
+    ws_s: Optional[float] = None,
+    baseline_s: float = 30.0,
+    z_threshold: float = 4.0,
+    highpass: Optional[float] = None,
+    lowpass: Optional[float] = None,
+    notch: Optional[float] = None,
+    reference: Optional[str] = None,
+    sfreq: Optional[float] = None,
+) -> dict:
+    """Runs the strictly causal ST transition detector (`ddalab detect`) on `file`."""
+    argv = ["detect", "--file", os.fspath(file), "--baseline-s", str(baseline_s), "--z-threshold", str(z_threshold)]
+    if channels is not None:
+        argv += ["--channels", *map(str, channels)]
+    if wl is not None:
+        argv += ["--wl", str(wl)]
+    if wl_s is not None:
+        argv += ["--wl-s", str(wl_s)]
+    if ws is not None:
+        argv += ["--ws", str(ws)]
+    if ws_s is not None:
+        argv += ["--ws-s", str(ws_s)]
+    if highpass is not None:
+        argv += ["--highpass", str(highpass)]
+    if lowpass is not None:
+        argv += ["--lowpass", str(lowpass)]
+    if notch is not None:
+        argv += ["--notch", str(notch)]
+    if reference is not None:
+        argv += ["--reference", _reference(reference) or ""]
+    if sfreq is not None:
+        argv += ["--sr", str(sfreq)]
+    return _command(argv)
 
 
 def quality(
@@ -566,8 +771,8 @@ def delay_landscape(
 
 
 def classify_arrays(
-    segments: Sequence[Any],
-    labels: Sequence[str],
+    segments: Any,
+    labels: Optional[Sequence[str]] = None,
     *,
     groups: Optional[Sequence[str]] = None,
     ch_names: Optional[Sequence[str]] = None,
@@ -582,17 +787,33 @@ def classify_arrays(
     shrinkage: float = 0.05,
     nested: bool = True,
     top: int = 8,
+    highpass: Optional[float] = None,
+    lowpass: Optional[float] = None,
+    notch: Optional[float] = None,
+    sfreq: Optional[float] = None,
 ) -> dict:
-    """Runs DDA structure selection and LDA classification directly on in-memory `(channels, samples)` arrays."""
+    """Runs DDA structure selection and LDA classification on in-memory `(channels, samples)` arrays or MNE `Epochs`."""
     import numpy as np
 
-    arrays = [np.ascontiguousarray(s, dtype=np.float64) for s in segments]
+    if hasattr(segments, "get_data") and hasattr(segments, "events"):
+        arrays, ep_ch_names, ep_labels = _extract_epochs_data(segments)
+        if ch_names is None:
+            ch_names = ep_ch_names
+        if labels is None:
+            labels = ep_labels
+        if sfreq is None and hasattr(segments, "info") and "sfreq" in segments.info:
+            sfreq = float(segments.info["sfreq"])
+    else:
+        arrays = [np.ascontiguousarray(s, dtype=np.float64) for s in segments]
+
     if not arrays:
         raise ValueError("segments must be non-empty")
+    if labels is None:
+        raise ValueError("labels must be provided when segments is not a labeled MNE Epochs object")
     n_ch = arrays[0].shape[0]
     names = list(ch_names) if ch_names is not None else [f"ch{i}" for i in range(n_ch)]
     grp = list(groups) if groups is not None else [f"g{i}" for i in range(len(arrays))]
-    config = {
+    config: dict[str, Any] = {
         "wl": int(wl),
         "ws": int(ws),
         "dm": int(dm),
@@ -604,6 +825,14 @@ def classify_arrays(
         "shrinkage": float(shrinkage),
         "nested": bool(nested),
     }
+    if highpass is not None or lowpass is not None or notch is not None:
+        config["preprocessing_options"] = {
+            "highpass": highpass,
+            "lowpass": lowpass,
+            "notch": notch,
+        }
+        if sfreq is not None:
+            config["sampling_rate"] = float(sfreq)
     return json.loads(
         _core.classify_arrays(
             arrays,

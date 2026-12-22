@@ -32,6 +32,9 @@ pub struct QualityConfig {
     /// Mask window when its raw std falls below `min_window_std_ratio * channel_median_std` (default 0.01).
     #[serde(default = "default_min_std_ratio")]
     pub min_window_std_ratio: f64,
+    /// Mask window when its raw std exceeds `max_window_std_ratio * channel_median_std` (impulse/movement artifact; default 10.0, 0 disables).
+    #[serde(default = "default_max_std_ratio")]
+    pub max_window_std_ratio: f64,
     /// Window length in samples.
     pub window_length: usize,
     /// Window step in samples.
@@ -65,6 +68,9 @@ fn default_max_line_ratio() -> f64 {
 fn default_min_std_ratio() -> f64 {
     0.01
 }
+fn default_max_std_ratio() -> f64 {
+    10.0
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelQuality {
@@ -75,6 +81,8 @@ pub struct ChannelQuality {
     pub median_window_std: f64,
     pub masked_window_count: usize,
     pub flatline_window_count: usize,
+    #[serde(default)]
+    pub impulse_window_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,16 +197,26 @@ pub fn evaluate_columns_quality(
         } else {
             f64::INFINITY
         };
+        let high_threshold = if median_std.is_finite() && config.max_window_std_ratio > 0.0 {
+            median_std * config.max_window_std_ratio
+        } else {
+            f64::INFINITY
+        };
 
         let mut mask = vec![false; total_windows];
         let mut masked_count = 0usize;
         let mut flat_count = 0usize;
+        let mut impulse_count = 0usize;
         for w in 0..total_windows {
             if flat_flags[w] {
                 flat_count += 1;
             }
             let low_amp = !stds[w].is_finite() || stds[w] < threshold;
-            if low_amp || flat_flags[w] {
+            let high_amp = stds[w].is_finite() && stds[w] > high_threshold;
+            if high_amp {
+                impulse_count += 1;
+            }
+            if low_amp || flat_flags[w] || high_amp {
                 mask[w] = true;
                 masked_count += 1;
             }
@@ -214,6 +232,7 @@ pub fn evaluate_columns_quality(
             median_window_std: median_std,
             masked_window_count: masked_count,
             flatline_window_count: flat_count,
+            impulse_window_count: impulse_count,
         };
         (ch_q, mask)
     };
@@ -423,6 +442,10 @@ mod tests {
         for v in &mut ch0[2000..2600] {
             *v = -12.65;
         }
+        // Inject a high-amplitude impulse pop around [4000..4050].
+        for i in 4000..4050 {
+            ch0[i] = if i % 2 == 0 { 250.0 } else { -250.0 };
+        }
         let ch1: Vec<f64> = (0..n)
             .map(|i| {
                 let t = i as f64 / fs;
@@ -437,6 +460,7 @@ mod tests {
             broadband_high_hz: 200.0,
             max_line_power_ratio: 0.10,
             min_window_std_ratio: 0.01,
+            max_window_std_ratio: 10.0,
             window_length: 500,
             window_step: 250,
             start_sample: 0,
@@ -456,7 +480,8 @@ mod tests {
         assert!(rep.channels[1].excluded_line_noise);
         assert!(rep.channels[1].line_power_ratio > 0.8);
         assert_eq!(rep.excluded_channels, vec![1]);
-        assert!(rep.channels[0].masked_window_count >= 1);
+        assert!(rep.channels[0].masked_window_count >= 2);
         assert!(rep.channels[0].flatline_window_count >= 1);
+        assert!(rep.channels[0].impulse_window_count >= 1);
     }
 }

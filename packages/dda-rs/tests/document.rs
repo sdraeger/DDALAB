@@ -37,6 +37,7 @@ impl Recording {
             kind,
             bids_status: None,
             bids_type: None,
+            coords: None,
         };
         let mut state = 0x5EED_0010_u64;
         let mut noise = move || {

@@ -189,10 +189,12 @@ impl Variant {
     }
 }
 
-/// The variants of the SELECT mask (ST, CT, CD, DE, SY), which the web app, agents and `ddalab variants` offer; the CCD
-/// family runs when named but is not offered.
+/// The variants of the SELECT mask (ST, CT, CD, DE, SY) plus null-calibrated conditioned coupling (CCDLOG, CCDSIG),
+/// which the web app, agents and `ddalab variants` offer; other CCD variants still run when named.
 pub fn offered_variants() -> impl Iterator<Item = &'static Variant> {
-    VARIANTS.iter().filter(|v| v.mask_position.is_some())
+    VARIANTS.iter().filter(|v| {
+        v.mask_position.is_some() || matches!(v.abbreviation, "CCDLOG" | "CCDSIG")
+    })
 }
 
 /// The SELECT mask of `variants` (abbreviations), space-separated as requests store it.

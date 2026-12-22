@@ -290,6 +290,7 @@ fn open_edf_single(files: &FileSet, name: &str) -> Result<EdfReader> {
             kind,
             bids_status: None,
             bids_type: None,
+            coords: None,
         });
         slots.push(Slot {
             byte_offset: record_bytes,

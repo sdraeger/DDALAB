@@ -44,6 +44,32 @@ pub fn apply_bids_sidecars(info: &mut RecordingInfo, files: &FileSet) {
         let warnings = json_warnings(&text, info.sample_count, info.sample_rate_hz);
         info.warnings.extend(warnings);
     }
+
+    // Populate 3D electrode coordinates from any sibling `*_electrodes.tsv` (columns: name, x, y, z).
+    let elec_name = files
+        .files
+        .keys()
+        .find(|name| name.ends_with("_electrodes.tsv"))
+        .cloned();
+    if let Some(elec_file) = elec_name {
+        if let Some(text) = read_sidecar(info, files, &elec_file) {
+            for row in tsv_rows(&text) {
+                let (Some(name), Some(x), Some(y), Some(z)) = (
+                    row.get("name"),
+                    row.get("x").and_then(|s| s.parse::<f64>().ok()),
+                    row.get("y").and_then(|s| s.parse::<f64>().ok()),
+                    row.get("z").and_then(|s| s.parse::<f64>().ok()),
+                ) else {
+                    continue;
+                };
+                if x.is_finite() && y.is_finite() && z.is_finite() {
+                    for channel in info.channels.iter_mut().filter(|c| c.label == *name) {
+                        channel.coords = Some([x, y, z]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The text of sidecar `name`, noting it in `info.input_files`; `None` when `files` lacks it or reading fails (a warning).
@@ -152,7 +178,7 @@ const MAX_DEPTH: usize = 6;
 #[cfg(not(target_arch = "wasm32"))]
 const SKIPPED: [&str; 3] = ["code", "derivatives", "sourcedata"];
 
-/// The `*_ieeg` and `*_eeg` recordings (`.edf`, `.bdf`, `.vhdr`) under `root`, sorted by path.
+/// The `*_ieeg`, `*_eeg`, and `*_meg` recordings under `root`, sorted by path.
 /// Entries whose name starts with `.` or is one of `SKIPPED` and directories deeper than `MAX_DEPTH` are skipped,
 /// and so is every directory that cannot be read; only `root` itself must be readable.
 #[cfg(not(target_arch = "wasm32"))]
@@ -191,6 +217,38 @@ fn is_recording(path: &Path) -> bool {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let name = path.to_str().unwrap_or("");
     // A BIDS recording is in one of the binary formats; a text file there is a sidecar.
-    (stem.ends_with("_ieeg") || stem.ends_with("_eeg"))
+    (stem.ends_with("_ieeg") || stem.ends_with("_eeg") || stem.ends_with("_meg"))
         && Format::of(name).is_some_and(|format| format != Format::Text)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn discover_bids_recordings_includes_meg_fif() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("sub-01/eeg")).unwrap();
+        fs::create_dir_all(root.join("sub-01/meg")).unwrap();
+        fs::create_dir_all(root.join("derivatives/sub-01/meg")).unwrap();
+        fs::write(root.join("sub-01/eeg/sub-01_task-rest_eeg.edf"), b"").unwrap();
+        fs::write(root.join("sub-01/meg/sub-01_task-rest_meg.fif"), b"").unwrap();
+        fs::write(root.join("sub-01/meg/sub-01_task-rest_meg.json"), b"{}").unwrap();
+        fs::write(root.join("derivatives/sub-01/meg/sub-01_task-rest_meg.fif"), b"").unwrap();
+
+        let found = discover_bids_recordings(root).unwrap();
+        let names: Vec<String> = found
+            .iter()
+            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "sub-01/eeg/sub-01_task-rest_eeg.edf",
+                "sub-01/meg/sub-01_task-rest_meg.fif",
+            ]
+        );
+    }
 }

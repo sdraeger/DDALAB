@@ -145,6 +145,7 @@ pub fn open_eeglab(files: &FileSet, set_name: &str) -> Result<Box<dyn Reader>> {
             kind: ChannelKind::Signal,
             bids_status: None,
             bids_type: None,
+            coords: None,
         })
         .collect();
 

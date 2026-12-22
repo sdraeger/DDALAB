@@ -182,7 +182,7 @@ fn segments(
     args: &ClassifyArgs,
     reference: Option<&Reference>,
     progress: bool,
-) -> Result<(Vec<Segment>, Vec<String>), String> {
+) -> Result<(Vec<Segment>, Vec<String>, Option<f64>), String> {
     // (file, group, stretches; None: from annotations or the whole recording)
     let mut plan: Vec<(String, String, Option<Stretches>)> = Vec::new();
     if let Some(samples) = &args.samples {
@@ -254,9 +254,13 @@ fn segments(
         .collect();
 
     let mut labels = args.channels.clone();
+    let mut first_rate: Option<f64> = None;
     let mut out = Vec::new();
     for (file, group, stretches) in plan {
         let (_, reader) = open(&file, args.sr, reference)?;
+        if first_rate.is_none() {
+            first_rate = Some(reader.info().sample_rate_hz);
+        }
         let chosen = labels.get_or_insert_with(|| {
             let info = reader.info();
             info.analysis_channels()
@@ -303,13 +307,13 @@ fn segments(
             "no labeled segment: check the labels, the annotations and --segment".to_string(),
         );
     }
-    Ok((out, labels))
+    Ok((out, labels, first_rate))
 }
 
 /// The report of `ddalab classify` for `args`, its model reading recordings with the reference `args` name.
 pub fn train(args: &ClassifyArgs) -> Result<Report, String> {
     let reference = args.reference.parse()?;
-    let (segments, channels) = segments(args, reference.as_ref(), !args.quiet)?;
+    let (segments, channels, sample_rate) = segments(args, reference.as_ref(), !args.quiet)?;
     let config = SearchConfig {
         wl: args.wl,
         ws: args.ws,
@@ -321,6 +325,12 @@ pub fn train(args: &ClassifyArgs) -> Result<Report, String> {
         folds: args.folds,
         shrinkage: args.shrinkage,
         nested: !args.no_nested,
+        preprocessing_options: crate::types::PreprocessingOptions {
+            highpass: args.highpass,
+            lowpass: args.lowpass,
+            notch: args.notch,
+        },
+        sampling_rate: sample_rate,
     };
     if !args.quiet {
         eprintln!(

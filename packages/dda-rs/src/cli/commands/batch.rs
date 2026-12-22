@@ -1,7 +1,9 @@
-use super::run::{analyze, Job};
+use super::open;
+use super::run::{analyze, analyze_open, Job};
 use crate::cli::args::BatchArgs;
 use crate::cli::{execution_error, exit_codes, input_error, output, Failure};
 use crate::io::discover_bids_recordings;
+use crate::quality::{evaluate_reader_quality, QualityConfig};
 use crate::DDARequest;
 use serde::Serialize;
 use serde_json::json;
@@ -68,6 +70,19 @@ pub fn execute(args: BatchArgs) -> Result<(), Failure> {
         std::fs::create_dir_all(dir).map_err(|e| {
             execution_error(format!("Failed to create output directory '{dir}': {e}"))
         })?;
+        if args.bids_derivatives {
+            let desc_path = Path::new(dir).join("dataset_description.json");
+            let desc = json!({
+                "Name": "DDALAB Derivatives",
+                "BIDSVersion": "1.9.0",
+                "DatasetType": "derivative",
+                "GeneratedBy": [{
+                    "Name": "DDALAB",
+                    "Version": env!("CARGO_PKG_VERSION"),
+                }],
+            });
+            output::write_json(&desc, false, desc_path.to_str()).map_err(execution_error)?;
+        }
     }
 
     // Recording paths in the manifest start with the BIDS directory's own name, as `ds003029/sub-01/...`.
@@ -96,20 +111,91 @@ pub fn execute(args: BatchArgs) -> Result<(), Failure> {
         }
 
         let outcome = (|| -> Result<Done, String> {
-            let analysis = analyze(Job {
-                request: DDARequest {
-                    file_path: file_path.clone(),
-                    ..shared.clone()
-                },
-                timing: timing.clone(),
-                range: Default::default(),
-                reference: reference.clone(),
-                device: args.device,
-                block_mb: args.block_mb,
-                bundle: None,
-                progress: false,
-            })
-            .map_err(|(_, message)| message)?;
+            let mut extra_warnings = Vec::new();
+            let mut req = DDARequest {
+                file_path: file_path.clone(),
+                ..shared.clone()
+            };
+            let analysis = if args.exclude_noisy {
+                let (file_set, reader) = open(file_path, req.sampling_rate, reference.as_ref())?;
+                let info = reader.info();
+                let analysis_ch = info.analysis_channels();
+                let mut selected: Vec<usize> = match req.channels.as_ref().filter(|c| !c.is_empty()) {
+                    Some(ch) => ch.clone(),
+                    None => (0..analysis_ch.len())
+                        .filter(|&i| !info.channels[analysis_ch[i]].is_bad())
+                        .collect(),
+                };
+                if !selected.is_empty() {
+                    let qcfg = QualityConfig {
+                        line_freq_hz: args.line_freq,
+                        line_band_half_width_hz: 2.0,
+                        broadband_low_hz: 0.5,
+                        broadband_high_hz: 200.0,
+                        max_line_power_ratio: 0.10,
+                        min_window_std_ratio: 0.01,
+                        max_window_std_ratio: 10.0,
+                        window_length: req.window_parameters.window_length as usize,
+                        window_step: req.window_parameters.window_step as usize,
+                        start_sample: 0,
+                        end_sample: None,
+                        channels: Some(selected.clone()),
+                    };
+                    if let Ok(report) = evaluate_reader_quality(&*reader, &qcfg) {
+                        if !report.excluded_channels.is_empty() {
+                            let drop_set: std::collections::HashSet<usize> =
+                                report.excluded_channels.iter().copied().collect();
+                            let dropped_labels: Vec<String> = report
+                                .channels
+                                .iter()
+                                .filter(|c| drop_set.contains(&c.channel_index))
+                                .map(|c| c.label.clone())
+                                .collect();
+                            selected.retain(|c| !drop_set.contains(c));
+                            extra_warnings.push(format!(
+                                "Excluded {} line-noise channel(s): {}",
+                                dropped_labels.len(),
+                                dropped_labels.join(", ")
+                            ));
+                            if selected.is_empty() {
+                                return Err(format!(
+                                    "{file_path}: all selected channels were excluded by line-noise quality rules"
+                                ));
+                            }
+                        }
+                    }
+                    req.channels = Some(selected);
+                }
+                analyze_open(
+                    Job {
+                        request: req,
+                        timing: timing.clone(),
+                        range: Default::default(),
+                        reference: reference.clone(),
+                        device: args.device,
+                        block_mb: args.block_mb,
+                        bundle: None,
+                        progress: false,
+                    },
+                    &file_set,
+                    &*reader,
+                )
+                .map_err(|(_, message)| message)?
+            } else {
+                analyze(Job {
+                    request: req,
+                    timing: timing.clone(),
+                    range: Default::default(),
+                    reference: reference.clone(),
+                    device: args.device,
+                    block_mb: args.block_mb,
+                    bundle: None,
+                    progress: false,
+                })
+                .map_err(|(_, message)| message)?
+            };
+            let mut all_warnings = analysis.warnings;
+            all_warnings.extend(extra_warnings);
             if !args.quiet {
                 eprintln!("  Backend: pure-rust ({})", args.device);
             }
@@ -120,9 +206,20 @@ pub fn execute(args: BatchArgs) -> Result<(), Failure> {
                 // Kept as JSON text until the manifest prints: a parsed tree costs some 32 bytes per number.
                 let inline =
                     serde_json::value::to_raw_value(document).map_err(|e| e.to_string())?;
-                return Ok((analysis.warnings, analysis.sample_rate_hz, None, inline));
+                return Ok((all_warnings, analysis.sample_rate_hz, None, inline));
             };
-            let path = Path::new(dir).join(output_name(file_path));
+            let path = if args.bids_derivatives {
+                let rel = bids_derivative_rel_path(file_path, root, &document.variants);
+                let full = Path::new(dir).join(rel);
+                if let Some(parent) = full.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        format!("Failed to create derivative directory '{}': {e}", parent.display())
+                    })?;
+                }
+                full
+            } else {
+                Path::new(dir).join(output_name(file_path))
+            };
             output::write_json(document, args.compact, path.to_str())
                 .map_err(|error| format!("Error writing output: {}", error))?;
             let rows: serde_json::Map<String, serde_json::Value> = document
@@ -135,7 +232,7 @@ pub fn execute(args: BatchArgs) -> Result<(), Failure> {
             )
             .map_err(|e| e.to_string())?;
             Ok((
-                analysis.warnings,
+                all_warnings,
                 analysis.sample_rate_hz,
                 Some(path.to_string_lossy().into_owned()),
                 counts,
@@ -272,6 +369,47 @@ fn canonical(path: &str) -> String {
         |_| path.to_string(),
         |resolved| resolved.to_string_lossy().into_owned(),
     )
+}
+
+/// BIDS-Derivatives relative output path: preserves `sub-<id>/[ses-<id>/]<modality>/` under `root`
+/// and writes `<prefix>_desc-dda<VAR>_dda.json` (stripping trailing modality suffix such as `_eeg`).
+fn bids_derivative_rel_path(
+    file: &str,
+    bids_root: Option<&Path>,
+    variants: &[crate::document::VariantDocument],
+) -> PathBuf {
+    let p = Path::new(file);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dataset".to_string());
+    let base = strip_bids_modality_suffix(&stem);
+    let desc = match variants {
+        [single] => format!("dda{}", single.id),
+        _ => "dda".to_string(),
+    };
+    let filename = format!("{base}_desc-{desc}_dda.json");
+    if let Some(root) = bids_root {
+        if let Ok(rel) = p.strip_prefix(root) {
+            if let Some(parent) = rel.parent() {
+                if !parent.as_os_str().is_empty() {
+                    return parent.join(filename);
+                }
+            }
+        }
+    }
+    PathBuf::from(filename)
+}
+
+fn strip_bids_modality_suffix(stem: &str) -> &str {
+    for suffix in ["_eeg", "_ieeg", "_meg", "_emg", "_ecg", "_nirs", "_fnirs"] {
+        if let Some(prefix) = stem.strip_suffix(suffix) {
+            if !prefix.is_empty() {
+                return prefix;
+            }
+        }
+    }
+    stem
 }
 
 /// `<stem>.<sha8>.dda.json` as the Python batch names a result: the stem of `file` with every character
@@ -525,5 +663,29 @@ mod tests {
         let req = args.dda.request("").unwrap();
         let timing = args.dda.physical_timing();
         assert!(mixed_rate_warnings(&[250.0, 1000.0], &req, &timing).is_empty());
+    }
+
+    #[test]
+    fn test_bids_derivative_rel_path_preserves_hierarchy() {
+        let root = Path::new("/data/ds001");
+        let file = "/data/ds001/sub-01/ses-02/ieeg/sub-01_ses-02_task-rest_ieeg.edf";
+        let single_st = vec![crate::document::VariantDocument {
+            id: "ST".into(),
+            label: "Single Timeseries".into(),
+            row_labels: vec![],
+            matrix: vec![],
+            min_value: None,
+            max_value: None,
+            row_mean_absolute: None,
+            row_peak_absolute: None,
+            coefficient_matrices: None,
+            fit_error_matrix: None,
+            arrays: None,
+        }];
+        let rel = bids_derivative_rel_path(file, Some(root), &single_st);
+        assert_eq!(
+            rel,
+            PathBuf::from("sub-01/ses-02/ieeg/sub-01_ses-02_task-rest_desc-ddaST_dda.json")
+        );
     }
 }

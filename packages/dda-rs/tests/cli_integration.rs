@@ -101,7 +101,13 @@ fn test_variants_json() {
     let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert!(parsed.is_array());
     let arr = parsed.as_array().unwrap();
-    assert_eq!(arr.len(), 5); // the SELECT-mask variants; the CCD family is not offered
+    assert_eq!(arr.len(), 7); // 5 SELECT-mask variants + CCDLOG & CCDSIG
+    let abbrevs: Vec<&str> = arr
+        .iter()
+        .map(|v| v.get("abbreviation").unwrap().as_str().unwrap())
+        .collect();
+    assert!(abbrevs.contains(&"CCDLOG"));
+    assert!(abbrevs.contains(&"CCDSIG"));
 }
 
 // =============================================================================

@@ -271,6 +271,7 @@ pub fn open_ascii(
             kind: ChannelKind::Signal,
             bids_status: None,
             bids_type: None,
+            coords: None,
         })
         .collect();
     let sample_count = rows;
@@ -373,6 +374,7 @@ pub fn open_matrix(
             kind: ChannelKind::Signal,
             bids_status: None,
             bids_type: None,
+            coords: None,
         })
         .collect();
     let sample_count = (data.len() / width) as u64;

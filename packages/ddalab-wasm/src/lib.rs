@@ -868,3 +868,18 @@ pub unsafe extern "C" fn ddalab_delay_landscape(handle: u32, req_ptr: u32, req_l
         serde_json::to_value(&result).map_err(|e| invalid(e.to_string()))
     })())
 }
+
+/// Runs strictly causal regime-shift / transition detection on `handle`.
+///
+/// # Safety
+/// `req_ptr` and `req_len` name a UTF-8 JSON buffer (`DetectConfig`) the host wrote.
+#[no_mangle]
+pub unsafe extern "C" fn ddalab_detect_transitions(handle: u32, req_ptr: u32, req_len: u32) -> u64 {
+    json_reply((|| {
+        let reader = recording(handle)?;
+        let cfg: dda_rs::detect::DetectConfig =
+            parse(input(req_ptr, req_len), "detect transitions config")?;
+        let report = dda_rs::detect::detect_reader_transitions(&*reader, &cfg)?;
+        serde_json::to_value(&report).map_err(|e| invalid(e.to_string()))
+    })())
+}

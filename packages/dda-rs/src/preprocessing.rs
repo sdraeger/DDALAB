@@ -74,6 +74,75 @@ impl Biquad {
             *x = y;
         }
     }
+
+    #[inline]
+    fn step(&self, x: f64, z1: &mut f64, z2: &mut f64) -> f64 {
+        let y = self.b0 * x + *z1;
+        *z1 = self.b1 * x - self.a1 * y + *z2;
+        *z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+/// Stateful strictly causal multi-channel biquad cascade for real-time sample-by-sample streaming.
+#[derive(Debug, Clone)]
+pub struct CausalBiquadCascade {
+    sections: Vec<Biquad>,
+    state: Vec<(f64, f64)>,
+    n_channels: usize,
+}
+
+impl CausalBiquadCascade {
+    pub fn new(n_channels: usize, spec: FilterSpec, sample_rate_hz: f64) -> Self {
+        let mut sections = Vec::with_capacity(6);
+        if spec.is_active() && sample_rate_hz.is_finite() && sample_rate_hz > 0.0 {
+            let nyquist = sample_rate_hz * 0.5;
+            if let Some(hp) = spec.highpass.filter(|&f| f > 0.0 && f < nyquist) {
+                for q in BUTTERWORTH_Q {
+                    sections.push(Biquad::highpass(hp, q, sample_rate_hz));
+                }
+            }
+            if let Some(lp) = spec.lowpass.filter(|&f| f > 0.0 && f < nyquist) {
+                for q in BUTTERWORTH_Q {
+                    sections.push(Biquad::lowpass(lp, q, sample_rate_hz));
+                }
+            }
+            if let Some(notch) = spec.notch.filter(|&f| f > 0.0 && f < nyquist) {
+                sections.push(Biquad::notch(notch, sample_rate_hz));
+            }
+        }
+        let state = vec![(0.0, 0.0); n_channels * sections.len()];
+        Self {
+            sections,
+            state,
+            n_channels,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.sections.is_empty()
+    }
+
+    /// Filters one multi-channel sample row causally in place.
+    #[inline]
+    pub fn process_row(&mut self, row: &mut [f64]) {
+        if self.sections.is_empty() {
+            return;
+        }
+        let n_sec = self.sections.len();
+        for (ch, val) in row.iter_mut().take(self.n_channels).enumerate() {
+            let mut x = *val;
+            if !x.is_finite() {
+                continue;
+            }
+            let base = ch * n_sec;
+            for (s, sec) in self.sections.iter().enumerate() {
+                let (ref mut z1, ref mut z2) = self.state[base + s];
+                x = sec.step(x, z1, z2);
+            }
+            *val = x;
+        }
+    }
 }
 
 /// Complete filter specification (bandpass + optional power-line notch).
@@ -96,6 +165,29 @@ impl FilterSpec {
     pub fn is_active(&self) -> bool {
         self.highpass.is_some() || self.lowpass.is_some() || self.notch.is_some()
     }
+}
+
+/// Samples of context needed on each side of a block so zero-phase `filtfilt` matches a whole-recording pass.
+pub fn settling_halo(spec: FilterSpec, sample_rate_hz: f64) -> usize {
+    if !spec.is_active() || !(sample_rate_hz.is_finite() && sample_rate_hz > 0.0) {
+        return 0;
+    }
+    let hp_s = spec
+        .highpass
+        .filter(|&f| f.is_finite() && f > 0.0)
+        .map_or(0.0, |f| 4.0 / f);
+    let lp_s = spec
+        .lowpass
+        .filter(|&f| f.is_finite() && f > 0.0)
+        .map_or(0.0, |f| 4.0 / f);
+    let notch_s = spec
+        .notch
+        .filter(|&f| f.is_finite() && f > 0.0)
+        .map_or(0.0, |_| 4.0 / NOTCH_WIDTH_HZ);
+    let max_s = hp_s.max(lp_s).max(notch_s);
+    let min_halo = 64usize;
+    let max_halo = (10.0 * sample_rate_hz).ceil().max(min_halo as f64) as usize;
+    ((max_s * sample_rate_hz).ceil() as usize).clamp(min_halo, max_halo)
 }
 
 /// Validates filter cutoffs against `sample_rate_hz` and builds the biquad cascade.
@@ -243,5 +335,50 @@ mod tests {
         }
         let corr = dot / (norm_m.sqrt() * norm_s.sqrt());
         assert!(corr > 0.995, "expected zero-phase passband preservation, corr={corr}");
+    }
+
+    #[test]
+    fn settling_halo_scales_with_filter_cutoff() {
+        assert_eq!(settling_halo(FilterSpec::default(), 500.0), 0);
+        let fast = FilterSpec {
+            lowpass: Some(40.0),
+            ..Default::default()
+        };
+        let slow = FilterSpec {
+            highpass: Some(1.0),
+            ..Default::default()
+        };
+        assert!(settling_halo(slow, 500.0) > settling_halo(fast, 500.0));
+        assert!(settling_halo(slow, 500.0) >= 2000);
+    }
+
+    #[test]
+    fn causal_online_filter_attenuates_60hz_and_dc_drift() {
+        let fs = 500.0;
+        let spec = FilterSpec {
+            highpass: Some(2.0),
+            lowpass: Some(40.0),
+            notch: Some(60.0),
+        };
+        let mut filt = CausalBiquadCascade::new(1, spec, fs);
+        let mut filt_noise = CausalBiquadCascade::new(1, spec, fs);
+        let mut pass_energy = 0.0;
+        let mut noise_energy = 0.0;
+        for i in 0..3000 {
+            let t = i as f64 / fs;
+            let mut row_pass = [(2.0 * PI * 10.0 * t).sin()];
+            let mut row_noise = [5.0 + 3.0 * (2.0 * PI * 60.0 * t).sin()];
+            filt.process_row(&mut row_pass);
+            filt_noise.process_row(&mut row_noise);
+            if i >= 1500 {
+                pass_energy += row_pass[0] * row_pass[0];
+                noise_energy += row_noise[0] * row_noise[0];
+            }
+        }
+        assert!(pass_energy > 500.0, "passband energy too low: {pass_energy}");
+        assert!(
+            noise_energy < 0.05 * pass_energy,
+            "expected strong DC+60Hz attenuation: noise={noise_energy}, pass={pass_energy}"
+        );
     }
 }

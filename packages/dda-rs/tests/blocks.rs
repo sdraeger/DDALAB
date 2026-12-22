@@ -77,6 +77,7 @@ impl Recording {
             kind,
             bids_status: None,
             bids_type: None,
+            coords: None,
         };
         let mut channels: Vec<ChannelInfo> = (0..signals[0].len())
             .map(|c| channel(format!("s{c}"), ChannelKind::Signal))

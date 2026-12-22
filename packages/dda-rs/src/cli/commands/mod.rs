@@ -1,9 +1,12 @@
 pub mod batch;
 pub mod classify;
+pub mod detect;
+pub mod group;
 pub mod info;
 pub mod inspect;
 pub mod landscape;
 pub mod mcp;
+pub mod quality;
 pub mod run;
 pub mod samples;
 pub mod stream;

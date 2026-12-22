@@ -269,6 +269,7 @@ pub fn open_brainvision(files: &FileSet, vhdr_name: &str) -> Result<Box<dyn Read
                 kind: ChannelKind::Signal,
                 bids_status: None,
                 bids_type: None,
+                coords: None,
             })
         })
         .collect::<Result<Vec<_>>>()?;

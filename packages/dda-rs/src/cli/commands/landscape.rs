@@ -4,8 +4,9 @@ use crate::cli::dda_params::seconds_to_samples;
 use crate::cli::{execution_error, input_error, output, Failure};
 use crate::error::DDAError;
 use crate::landscape::{
-    compute_reader_delay_landscape, DelayLandscapeRequest, DelayLandscapeResult,
+    compute_reader_delay_landscape, DelayLandscapeRequest, DelayLandscapeResult, LandscapeObjective,
 };
+use crate::types::PreprocessingOptions;
 
 pub fn compute(args: &LandscapeArgs) -> Result<DelayLandscapeResult, Failure> {
     let reference = args.reference.parse().map_err(input_error)?;
@@ -52,6 +53,17 @@ pub fn compute(args: &LandscapeArgs) -> Result<DelayLandscapeResult, Failure> {
     }
 
     let (first, last) = args.range.samples(info, &args.file).map_err(input_error)?;
+    let objective = match args.objective.as_str() {
+        "surrogate-gain" => LandscapeObjective::SurrogateGain,
+        "contrast" => LandscapeObjective::Contrast,
+        _ => LandscapeObjective::MinFitError,
+    };
+    let contrast_start_sample = args
+        .contrast_start
+        .map(|s| (s.max(0.0) * rate).floor() as u64);
+    let contrast_end_sample = args
+        .contrast_end
+        .map(|s| (s.max(0.0) * rate).floor() as u64);
     let request = DelayLandscapeRequest {
         channels,
         start_sample: first,
@@ -63,6 +75,15 @@ pub fn compute(args: &LandscapeArgs) -> Result<DelayLandscapeResult, Failure> {
         model_terms: args.model.clone(),
         delay_min: args.delay_min,
         delay_max: args.delay_max,
+        preprocessing_options: PreprocessingOptions {
+            highpass: args.highpass,
+            lowpass: args.lowpass,
+            notch: args.notch,
+        },
+        sampling_rate: Some(rate),
+        objective,
+        contrast_start_sample,
+        contrast_end_sample,
     };
 
     compute_reader_delay_landscape(&*reader, &request).map_err(|error| match error {
