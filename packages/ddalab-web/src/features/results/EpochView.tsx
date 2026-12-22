@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { engine } from "../../app/recordings";
 import { overviewLevel, type ResultTile, TILE_CELLS } from "../../render/resultPyramid";
 import styles from "./Results.module.css";
-import { computeEpochAverage } from "./viewsMath";
+import { computeEpochAverage, computeEpochPermutationTest, extractEpochTrials } from "./viewsMath";
 
 const PALETTE = ["#2563eb", "#dc2626", "#059669", "#d97706"];
 
@@ -31,6 +31,7 @@ export default function EpochView(props: {
   }, [annotations]);
 
   const [selectedLabel, setSelectedLabel] = useState<string>(() => grouped[0]?.[0] ?? "");
+  const [compareLabel, setCompareLabel] = useState<string>("");
   const [halfSpanS, setHalfSpanS] = useState(5);
   const [samples, setSamples] = useState<{
     centers: number[];
@@ -50,6 +51,14 @@ export default function EpochView(props: {
     () => grouped.find(([label]) => label === selectedLabel)?.[1] ?? [],
     [grouped, selectedLabel],
   );
+  const compareOnsets = useMemo(
+    () => (compareLabel ? (grouped.find(([label]) => label === compareLabel)?.[1] ?? []) : []),
+    [grouped, compareLabel],
+  );
+  const allNeededOnsets = useMemo(
+    () => (compareOnsets.length > 0 ? [...selectedOnsets, ...compareOnsets] : selectedOnsets),
+    [selectedOnsets, compareOnsets],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -60,11 +69,11 @@ export default function EpochView(props: {
       const arr = await engine.resultArray(resultId, variantId, array);
       // Prefer exact level-0 tiles covering the selected event windows when <= 12 tiles; otherwise use overviewLevel.
       const neededTiles = new Set<number>();
-      if (selectedOnsets.length > 0 && centers.length > 1) {
+      if (allNeededOnsets.length > 0 && centers.length > 1) {
         const c0 = centers[0];
         const step = (centers[centers.length - 1] - c0) / (centers.length - 1);
         if (step > 0) {
-          for (const onset of selectedOnsets) {
+          for (const onset of allNeededOnsets) {
             const w0 = Math.max(0, Math.floor((onset - halfSpanS - c0) / step));
             const w1 = Math.min(arr.windows - 1, Math.ceil((onset + halfSpanS - c0) / step));
             if (w1 < 0 || w0 >= arr.windows) continue;
@@ -116,7 +125,7 @@ export default function EpochView(props: {
     return () => {
       cancelled = true;
     };
-  }, [resultId, variantId, array, centers, selectedOnsets, halfSpanS]);
+  }, [resultId, variantId, array, centers, allNeededOnsets, halfSpanS]);
 
   const activeRows = useMemo(() => {
     if (pinnedRows.length > 0) return pinnedRows.slice(0, 4);
@@ -131,14 +140,36 @@ export default function EpochView(props: {
       .map((r, i) => {
         const rowValues = new Float64Array(samples.windows);
         for (let w = 0; w < samples.windows; w++) rowValues[w] = samples.values[w * samples.rows + r];
+        const curve = computeEpochAverage(
+          samples.centers,
+          rowValues,
+          selectedOnsets,
+          halfSpanS,
+          halfSpanS,
+          40,
+        );
+        const trialsA = extractEpochTrials(
+          samples.centers,
+          rowValues,
+          selectedOnsets,
+          halfSpanS,
+          halfSpanS,
+          40,
+        );
+        const trialsB =
+          compareOnsets.length > 0
+            ? extractEpochTrials(samples.centers, rowValues, compareOnsets, halfSpanS, halfSpanS, 40)
+            : null;
+        const stats = computeEpochPermutationTest(curve.relS, trialsA, trialsB, 0.05, 300);
         return {
           row: r,
           label: rowLabels[r] ?? `Row ${r + 1}`,
           color: PALETTE[i % PALETTE.length],
-          curve: computeEpochAverage(samples.centers, rowValues, selectedOnsets, halfSpanS, halfSpanS, 40),
+          curve,
+          stats,
         };
       });
-  }, [samples, selectedOnsets, activeRows, rowLabels, halfSpanS]);
+  }, [samples, selectedOnsets, compareOnsets, activeRows, rowLabels, halfSpanS]);
 
   if (error) {
     return (
@@ -204,6 +235,25 @@ export default function EpochView(props: {
             ))}
           </select>
         </label>
+        {grouped.length > 1 && (
+          <label className={styles.subControl}>
+            <span>Test vs</span>
+            <select
+              className={styles.subSelect}
+              value={compareLabel}
+              onChange={(e) => setCompareLabel(e.target.value)}
+            >
+              <option value="">Pre-event baseline</option>
+              {grouped
+                .filter(([label]) => label !== selectedLabel)
+                .map(([label, onsets]) => (
+                  <option key={label} value={label}>
+                    {label} ({onsets.length})
+                  </option>
+                ))}
+            </select>
+          </label>
+        )}
         <div className={styles.toggles}>
           {[2, 5, 10].map((s) => (
             <button
@@ -219,6 +269,9 @@ export default function EpochView(props: {
         </div>
         <span className={styles.subMeta}>
           {trialCount} aligned {trialCount === 1 ? "trial" : "trials"} · mean ± IQR
+          {series[0]
+            ? ` · ${series[0].stats.significantBins > 0 ? `${series[0].stats.significantBins} sig bins (q < 0.05)` : "n.s. (perm FDR)"}`
+            : ""}
         </span>
         <div className={styles.epochLegend}>
           {series.map((s) => (
@@ -257,10 +310,11 @@ export default function EpochView(props: {
         <text x={ml - 5} y={mt + ph} textAnchor="end" fontSize="9" fill="var(--muted)">
           {lo.toPrecision(3)}
         </text>
-        {series.map((s) => {
+        {series.map((s, si) => {
           const ptsMean: string[] = [];
           const upper: string[] = [];
           const lower: string[] = [];
+          const binW = pw / Math.max(1, s.curve.relS.length);
           for (let b = 0; b < s.curve.relS.length; b++) {
             const x = xOf(s.curve.relS[b]);
             if (Number.isFinite(s.curve.mean[b]))
@@ -272,6 +326,21 @@ export default function EpochView(props: {
           }
           return (
             <g key={s.row}>
+              {s.stats.significant.map((sig, b) =>
+                sig ? (
+                  <rect
+                    key={`sig-${s.curve.relS[b]}`}
+                    x={xOf(s.curve.relS[b]) - binW / 2}
+                    y={mt + si * 4}
+                    width={binW}
+                    height={3}
+                    fill={s.color}
+                    fillOpacity={0.85}
+                  >
+                    <title>{`${s.label} @ ${s.curve.relS[b].toFixed(2)}s: q=${s.stats.qValues[b].toPrecision(2)}`}</title>
+                  </rect>
+                ) : null,
+              )}
               {upper.length > 1 && (
                 <polygon points={[...upper, ...lower].join(" ")} fill={s.color} fillOpacity={0.16} />
               )}

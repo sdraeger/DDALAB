@@ -132,10 +132,12 @@ test("a_bids_folder_runs_the_recordings_the_cli_discovers_in_its_order", () => {
     "fixtures/sourcedata/sub-05_eeg.bdf",
     "fixtures/a/b/c/d/e/f/sub-06_ieeg.EDF",
     "fixtures/a/b/c/d/e/f/g/sub-07_ieeg.edf",
+    "fixtures/sub-08/meg/sub-08_task-rest_meg.fif",
   ].map((path) => ({ path }));
   expect(discovered(listed, "fixtures").map((r) => r.path)).toEqual([
     "fixtures/a/b/c/d/e/f/sub-06_ieeg.EDF",
     ...paths,
+    "fixtures/sub-08/meg/sub-08_task-rest_meg.fif",
   ]);
 });
 

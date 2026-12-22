@@ -23,7 +23,7 @@
   # policy ignores frame-ancestors, report-uri and sandbox: keep them out of this line.
   Header always set Content-Security-Policy "default-src 'self'; \
     script-src 'self' 'wasm-unsafe-eval'; \
-    connect-src 'self' https://openneuro.org https://s3.amazonaws.com ws://127.0.0.1:* ws://localhost:*; \
+    connect-src 'self' https://openneuro.org https://s3.amazonaws.com https://api.dandiarchive.org https://dandiarchive.s3.amazonaws.com ws://127.0.0.1:* ws://localhost:*; \
     worker-src 'self'; img-src 'self' blob: data:; style-src 'self'; \
     base-uri 'none'; form-action 'none'"
 

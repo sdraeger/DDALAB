@@ -3,6 +3,13 @@
 // plans the run, and its message is shown as it is.
 import type { DDARequest, RecordingInfo, VariantInfo } from "./types";
 
+/** Optional physical-time specification so batches scale consistently across mixed sampling rates. */
+export interface PhysicalTiming {
+  wlS?: number;
+  wsS?: number;
+  delaysMs?: number[];
+}
+
 /** What the form holds, as typed. Expert values stay here in standard mode, which does not send them. */
 export interface DdaForm {
   expert: boolean;
@@ -21,6 +28,8 @@ export interface DdaForm {
   lowpass?: string;
   /** Optional zero-phase power-line notch frequency in Hz ("" | "50" | "60"). */
   notch?: "" | "50" | "60";
+  /** Physical units retained when edited in `s / ms` mode or chosen from a preset. */
+  physicalTiming?: PhysicalTiming;
 }
 
 export interface DdaDraft extends Omit<DdaForm, "variants"> {
@@ -118,22 +127,71 @@ export const DDA_PRESETS: readonly DdaPreset[] = [
   },
 ];
 
+function scalePositiveDelays(raw: readonly number[], factor: number): number[] {
+  const out: number[] = [];
+  for (const value of raw) {
+    if (value === 0) {
+      out.push(0);
+      continue;
+    }
+    let scaled = Math.max(1, Math.round(value * factor));
+    const prev = out[out.length - 1];
+    if (prev !== undefined && scaled <= prev) scaled = prev + 1;
+    out.push(scaled);
+  }
+  return out;
+}
+
+function sameNumbers(a: readonly number[], b: readonly number[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
 /** Converts `preset` into a `DdaForm` patch scaled to the recording's sampling rate `rateHz` (when known). */
 export function presetToForm(preset: DdaPreset, rateHz: number): DdaForm {
   const rate = rateHz > 0 ? rateHz : preset.referenceRateHz;
   const wl = Math.max(16, Math.round(preset.windowS * rate));
   const ws = Math.max(1, Math.min(wl, Math.round(preset.stepS * rate)));
+  const scaledDelays = scalePositiveDelays(preset.delays, rate / preset.referenceRateHz);
+  const delaysMs = preset.delays.map((d) => Number(((d * 1000) / preset.referenceRateHz).toFixed(4)));
+  const needsExpert = preset.expert || !sameNumbers(scaledDelays, STANDARD.delays);
   return {
-    expert: preset.expert,
+    expert: needsExpert,
     variants: [...preset.variants],
     windowLength: String(wl),
     windowStep: String(ws),
-    delays: preset.delays.join(", "),
+    delays: scaledDelays.join(", "),
     modelTerms: preset.modelTerms.join(" "),
     dm: String(preset.dm),
     order: String(preset.order),
     nrTau: String(preset.nrTau),
+    physicalTiming: {
+      wlS: preset.windowS,
+      wsS: preset.stepS,
+      delaysMs,
+    },
   };
+}
+
+/** Resolves any stored `physicalTiming` fields in `form` into sample counts for `rateHz`. */
+export function resolveFormForRate(form: DdaForm, rateHz: number): DdaForm {
+  const timing = form.physicalTiming;
+  if (!timing || !(rateHz > 0)) return form;
+  let next = form;
+  if (timing.wlS !== undefined && timing.wlS > 0) {
+    const wl = Math.max(1, Math.round(timing.wlS * rateHz));
+    next = { ...next, windowLength: String(wl) };
+  }
+  if (timing.wsS !== undefined && timing.wsS > 0) {
+    const wl = Number(next.windowLength) || 1;
+    const ws = Math.max(1, Math.min(wl, Math.round(timing.wsS * rateHz)));
+    next = { ...next, windowStep: String(ws) };
+  }
+  if (timing.delaysMs && timing.delaysMs.length > 0) {
+    const scaled = scalePositiveDelays(timing.delaysMs, rateHz / 1000);
+    const needsExpert = next.expert || !sameNumbers(scaled, STANDARD.delays);
+    next = { ...next, expert: needsExpert, delays: scaled.join(", ") };
+  }
+  return next;
 }
 
 /** The window defaults are the CLI's; ST is its default variant. */

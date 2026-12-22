@@ -72,6 +72,7 @@ import { VariantTabs, valueInfo } from "./VariantTabs";
 
 const CouplingView = lazy(() => import("./CouplingView"));
 const EpochView = lazy(() => import("./EpochView"));
+const SpatialView = lazy(() => import("./SpatialView"));
 
 const AXIS_CSS = 22;
 /** The heatmap's height as the user sets it, in CSS pixels: from the CSS minimum to 60 % of the window. */
@@ -236,12 +237,34 @@ function Heatmap({
   const dock = useStore((s) => s.resultDock);
   const rowPlotPosition = useStore((s) => s.rowPlotPosition);
   const [dragBadge, setDragBadge] = useState<{ label: string; snapped: boolean } | null>(null);
-  const [viewMode, setViewMode] = useState<"heatmap" | "coupling" | "epochs">("heatmap");
+  const [viewMode, setViewMode] = useState<"heatmap" | "coupling" | "epochs" | "spatial">("heatmap");
   const [showQuality, setShowQuality] = useState(false);
   const [qualityReport, setQualityReport] = useState<QualityReport | null>(null);
   const [qualityLoading, setQualityLoading] = useState(false);
 
   const isPairwise = useMemo(() => origLabels.some((l) => / (?:←|↔|&|<-|<->) /.test(l)), [origLabels]);
+  const spatialCoords = useMemo(() => {
+    if (manifest.channel_coords && Object.keys(manifest.channel_coords).length >= 3) {
+      return manifest.channel_coords;
+    }
+    if (!info) return undefined;
+    const out: Record<string, [number, number, number]> = {};
+    for (const ch of info.channels) {
+      if (ch.coords) out[ch.label] = ch.coords;
+    }
+    return Object.keys(out).length >= 3 ? out : undefined;
+  }, [manifest.channel_coords, info]);
+  const hasSeegShafts = useMemo(() => {
+    if (isPairwise) return false;
+    const counts = new Map<string, number>();
+    for (const lbl of origLabels) {
+      const m = (lbl.split("-")[0]?.trim() ?? lbl).match(/^([A-Za-z][A-Za-z' ]*?)(\d+)$/);
+      if (m) counts.set(m[1].trim(), (counts.get(m[1].trim()) ?? 0) + 1);
+    }
+    for (const n of counts.values()) if (n >= 2) return true;
+    return false;
+  }, [isPairwise, origLabels]);
+  const hasSpatial = !isPairwise && (Boolean(spatialCoords) || hasSeegShafts);
   const fingerprint = useStore((s) =>
     recordingId === null ? undefined : s.recordings[recordingId]?.fingerprint,
   );
@@ -252,10 +275,11 @@ function Heatmap({
     return [...recAnns, ...usrAnns];
   }, [info?.annotations, userAnnotations]);
 
-  // Reset sub-view to heatmap if switching to a variant that doesn't support coupling.
+  // Reset sub-view to heatmap if switching to a variant that doesn't support coupling or spatial.
   useEffect(() => {
     if (viewMode === "coupling" && !isPairwise) setViewMode("heatmap");
-  }, [viewMode, isPairwise]);
+    if (viewMode === "spatial" && !hasSpatial) setViewMode("heatmap");
+  }, [viewMode, isPairwise, hasSpatial]);
 
   // Run declarative raw-signal quality rules on demand when toggled on.
   useEffect(() => {
@@ -992,7 +1016,7 @@ function Heatmap({
             overrideScale={resolvedScale}
           />
         </Suspense>
-        {(isPairwise || allAnnotations.length > 0) && (
+        {(isPairwise || hasSpatial || allAnnotations.length > 0) && (
           <div className={styles.toggles}>
             <button
               type="button"
@@ -1010,6 +1034,16 @@ function Heatmap({
                 onClick={() => setViewMode("coupling")}
               >
                 Network
+              </button>
+            )}
+            {hasSpatial && (
+              <button
+                type="button"
+                className={styles.toggle}
+                data-pressed={viewMode === "spatial" || undefined}
+                onClick={() => setViewMode("spatial")}
+              >
+                Spatial
               </button>
             )}
             {allAnnotations.length > 0 && (
@@ -1061,6 +1095,18 @@ function Heatmap({
             rowLabels={origLabels}
             centers={centers}
             map={map}
+          />
+        </Suspense>
+      ) : viewMode === "spatial" ? (
+        <Suspense fallback={<p className={styles.message}>Loading spatial view…</p>}>
+          <SpatialView
+            resultId={resultId}
+            variantId={variant.id}
+            array={array}
+            rowLabels={origLabels}
+            centers={centers}
+            map={map}
+            coords={spatialCoords}
           />
         </Suspense>
       ) : viewMode === "epochs" ? (

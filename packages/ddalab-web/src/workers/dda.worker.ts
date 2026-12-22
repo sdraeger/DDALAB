@@ -52,6 +52,8 @@ self.addEventListener("message", async ({ data }: MessageEvent<DdaRequest>) => {
       self.postMessage({ ok: engine.quality(handle, data.quality) } satisfies DdaReply);
     } else if ("landscape" in data) {
       self.postMessage({ ok: engine.delayLandscape(handle, data.landscape) } satisfies DdaReply);
+    } else if ("detect" in data) {
+      self.postMessage({ ok: engine.detectTransitions(handle, data.detect) } satisfies DdaReply);
     } else if ("preview" in data) {
       const started = performance.now();
       const plan = engine.plan(handle, data.request, 32);

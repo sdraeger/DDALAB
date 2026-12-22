@@ -8,7 +8,7 @@ import { changed, database } from "../store/recent";
 import type { DdaForm } from "./ddaForm";
 import type { RecordingInput } from "./engine";
 import type { AnalysisRecord } from "./history";
-import type { RecordingInfo } from "./types";
+import type { RecordingInfo, Reference } from "./types";
 
 /**
  * Which channels each recording runs on. "signal": the analysis channels BIDS channels.tsv does not mark bad, all of
@@ -51,6 +51,8 @@ export interface BatchRecord {
   interval: IntervalRule;
   /** When true, runs declarative quality rules per recording and excludes flagged line-noise channels. */
   excludeNoisy?: boolean;
+  /** Re-reference montage captured from the active recording when the batch started. */
+  reference?: Reference;
   /** Every recording of the batch, in the order it runs them. */
   paths: string[];
   /** The recordings done, in the order they ran. */
@@ -141,9 +143,8 @@ const byComponents = (a: string, b: string) => {
 };
 
 /**
- * The recordings `ddalab batch --bids-dir` finds in the dataset `root`, in its order: `*_eeg` and `*_ieeg` stems of
- * `.edf`, `.bdf`, `.vhdr` and `.set` files at most 6 folders down, none under a hidden entry, code, derivatives or
- * sourcedata.
+ * The recordings `ddalab batch --bids-dir` finds in the dataset `root`, in its order: `*_eeg`, `*_ieeg`, and `*_meg`
+ * stems of binary recording files at most 6 folders down, none under a hidden entry, code, derivatives or sourcedata.
  */
 export function discovered<T extends { path: string }>(recordings: T[], root: string): T[] {
   const kept = recordings.filter(({ path }) => {
@@ -152,7 +153,7 @@ export function discovered<T extends { path: string }>(recordings: T[], root: st
     return (
       parts.length - 1 <= MAX_DEPTH &&
       !parts.some((part) => part.startsWith(".") || SKIPPED.includes(part)) &&
-      /_i?eeg$/.test(stem) &&
+      /_(?:i?eeg|meg)$/.test(stem) &&
       ["edf", "bdf", "vhdr", "set", "fif", "nwb"].includes(extension.toLowerCase())
     );
   });

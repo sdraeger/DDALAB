@@ -5,7 +5,7 @@ import { colorIndex, LUTS, type MapName } from "../../render/colormaps";
 import { overviewLevel, type ResultTile, TILE_CELLS } from "../../render/resultPyramid";
 import { setShownResult, useStore } from "../../store/store";
 import styles from "./Results.module.css";
-import { parseCouplingGraph } from "./viewsMath";
+import { couplingFdr, parseCouplingGraph } from "./viewsMath";
 
 export default function CouplingView(props: {
   resultId: string;
@@ -22,6 +22,7 @@ export default function CouplingView(props: {
 
   const [mode, setMode] = useState<"cursor" | "mean">("cursor");
   const [thresholdFrac, setThresholdFrac] = useState(0.35);
+  const [fdrOnly, setFdrOnly] = useState(() => variantId.toUpperCase() === "CCDSIG");
   const [tile, setTile] = useState<ResultTile | null>(null);
   const [cursorTile, setCursorTile] = useState<{ tile: ResultTile; w0: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -126,6 +127,7 @@ export default function CouplingView(props: {
   }, [tile, cursorTile, cursorWindow, targetS, rowLabels.length, centers, t0, t1, mode]);
 
   const graph = useMemo(() => parseCouplingGraph(rowLabels, slice), [rowLabels, slice]);
+  const fdr = useMemo(() => couplingFdr(slice, variantId, 0.05), [slice, variantId]);
   const lut = LUTS[map];
 
   if (error) {
@@ -146,7 +148,7 @@ export default function CouplingView(props: {
   const activeEdges = graph.edges.filter(
     (e) =>
       Number.isFinite(e.value) &&
-      Math.abs(e.value) >= cutoff &&
+      (fdrOnly ? fdr.significant[e.row] : Math.abs(e.value) >= cutoff) &&
       visibleNodes.includes(e.source) &&
       visibleNodes.includes(e.target),
   );
@@ -186,19 +188,35 @@ export default function CouplingView(props: {
             View mean
           </button>
         </div>
-        <label className={styles.subControl}>
-          <span>Threshold {Math.round(thresholdFrac * 100)}%</span>
-          <input
-            type="range"
-            min={0}
-            max={0.95}
-            step={0.05}
-            value={thresholdFrac}
-            onChange={(e) => setThresholdFrac(Number(e.target.value))}
-          />
-        </label>
+        <button
+          type="button"
+          className={styles.toggle}
+          data-pressed={fdrOnly || undefined}
+          title={
+            fdr.calibrated
+              ? "Filter edges by Benjamini-Hochberg FDR (q < 0.05) on CCDSIG surrogate p-values"
+              : "Filter edges by Benjamini-Hochberg FDR (q < 0.05) on robust MAD-z p-values"
+          }
+          onClick={() => setFdrOnly((v) => !v)}
+        >
+          BH-FDR (q &lt; 0.05)
+        </button>
+        {!fdrOnly && (
+          <label className={styles.subControl}>
+            <span>Threshold {Math.round(thresholdFrac * 100)}%</span>
+            <input
+              type="range"
+              min={0}
+              max={0.95}
+              step={0.05}
+              value={thresholdFrac}
+              onChange={(e) => setThresholdFrac(Number(e.target.value))}
+            />
+          </label>
+        )}
         <span className={styles.subMeta}>
           {activeEdges.length} / {graph.edges.length} edges
+          {fdrOnly ? (fdr.calibrated ? " · surrogate FDR" : " · MAD-z FDR") : ""}
         </span>
       </div>
       <div className={styles.couplingGrid}>

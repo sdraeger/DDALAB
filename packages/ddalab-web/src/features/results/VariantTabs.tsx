@@ -21,6 +21,14 @@ const VALUES: Record<string, [name: string, definition: string]> = {
     "RMSE reduction",
     "For a row A ← B: the RMSE of A's own model less the RMSE of A's model with B's terms added",
   ],
+  CCDLOG: [
+    "Conditioned log-MSE ratio",
+    "For a row A ← B: log(MSE₀ / MSE₁) conditioned on remaining selected channels",
+  ],
+  CCDSIG: [
+    "Surrogate confidence (1 − p)",
+    "Empirical null-calibrated confidence (1 − p) from circular-shift surrogates for A ← B",
+  ],
   DE: [
     "|ST/CT RMSE − 1|",
     "The mean RMSE of the channels' own models over the RMSE of their joint model, less one",

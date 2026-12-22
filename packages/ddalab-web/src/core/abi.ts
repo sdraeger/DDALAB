@@ -10,6 +10,8 @@ import type {
   DDARequest,
   DelayLandscapeRequest,
   DelayLandscapeResult,
+  DetectConfig,
+  DetectReport,
   EngineVersion,
   GpuBlockPlan,
   ManifestExtras,
@@ -63,6 +65,8 @@ export interface Core {
   quality(handle: number, config: QualityConfig): QualityReport;
   /** Computes a 2D `(tau1, tau2)` ST fit-error landscape on `handle`. */
   delayLandscape(handle: number, request: DelayLandscapeRequest): DelayLandscapeResult;
+  /** Runs strictly causal regime-shift / seizure-onset detection on `handle`. */
+  detectTransitions(handle: number, config: DetectConfig): DetectReport;
   manifest(handle: number, request: DDARequest, extras: ManifestExtras): ResultDocument;
   /** A SHA-256 stream: `update` throws on an error reply and `hex` ends the stream. */
   sha256(): { update(bytes: Uint8Array): void; hex(): string };
@@ -99,6 +103,7 @@ interface Exports {
   ddalab_classify(handle: number, ptr: number, len: number): bigint;
   ddalab_quality(handle: number, ptr: number, len: number): bigint;
   ddalab_delay_landscape(handle: number, ptr: number, len: number): bigint;
+  ddalab_detect_transitions(handle: number, ptr: number, len: number): bigint;
   ddalab_manifest(handle: number, ptr: number, len: number, extrasPtr: number, extrasLen: number): bigint;
   ddalab_sha256_new(): number;
   ddalab_sha256_update(id: number, ptr: number, len: number): bigint;
@@ -246,6 +251,8 @@ export async function instantiateCore(wasm: WebAssembly.Module, read: HostRead):
     quality: (handle, config) => withJson(config, (p, n) => json(abi.ddalab_quality(handle, p, n))),
     delayLandscape: (handle, request) =>
       withJson(request, (p, n) => json(abi.ddalab_delay_landscape(handle, p, n))),
+    detectTransitions: (handle, config) =>
+      withJson(config, (p, n) => json(abi.ddalab_detect_transitions(handle, p, n))),
     manifest: (handle, request, extras) =>
       withJson(request, (p, n) => withJson(extras, (q, m) => json(abi.ddalab_manifest(handle, p, n, q, m)))),
 

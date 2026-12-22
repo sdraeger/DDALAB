@@ -2,7 +2,11 @@
 // the stream's newest samples, its DDA results as they come and the latest class.
 import { Dialog } from "@base-ui/react/dialog";
 import { type FormEvent, useEffect, useRef, useState } from "react";
+import { refreshAnalyses } from "../../app/analyses";
+import { engine } from "../../app/recordings";
+import { messageOf } from "../../core/words";
 import { colorIndex, LUTS } from "../../render/colormaps";
+import { openResult } from "../../store/store";
 import controls from "../../styles/controls.module.css";
 import editor from "../inspector/MetadataEditor.module.css";
 import rail from "../library/LibraryRail.module.css";
@@ -71,6 +75,10 @@ export function LivePanel() {
 function LiveView(props: { address: string; onEnd(reason: string): void }) {
   const [live, setLive] = useState<LiveBuffer | null>(null);
   const [ended, setEnded] = useState<string>();
+  const [paused, setPaused] = useState(false);
+  const [snapshotStatus, setSnapshotStatus] = useState<string | null>(null);
+  const pausedRef = useRef(false);
+  pausedRef.current = paused;
   const [, redraw] = useState(0);
   const { address, onEnd } = props;
   useEffect(() => {
@@ -80,11 +88,12 @@ function LiveView(props: { address: string; onEnd(reason: string): void }) {
       SECONDS,
       (buffer) => {
         setLive(buffer);
+        if (pausedRef.current) return;
         // One redraw per frame, however many messages arrive in it.
         if (!frame) {
           frame = requestAnimationFrame(() => {
             frame = 0;
-            redraw((n) => n + 1);
+            if (!pausedRef.current) redraw((n) => n + 1);
           });
         }
       },
@@ -98,6 +107,112 @@ function LiveView(props: { address: string; onEnd(reason: string): void }) {
       disconnect();
     };
   }, [address, onEnd]);
+
+  const saveSnapshot = async () => {
+    if (!live) return;
+    const { header } = live;
+    const variantIds = Object.keys(header.variants);
+    const firstSeries = variantIds.map((v) => live.results(v)).find((s) => s.length > 0);
+    if (!firstSeries || firstSeries.length === 0) {
+      setSnapshotStatus("Wait for at least one DDA window before saving.");
+      return;
+    }
+    const centers = firstSeries.map((pt) => pt.t);
+    const variants = variantIds
+      .map((id) => {
+        const series = live.results(id);
+        const rowLabels = header.variants[id] ?? [];
+        const matrix: (number | null)[][] = rowLabels.map((_, r) =>
+          series.map((pt) => {
+            const v = pt.values[r];
+            return Number.isFinite(v) ? v : null;
+          }),
+        );
+        let minVal: number | null = null;
+        let maxVal: number | null = null;
+        for (const row of matrix) {
+          for (const v of row) {
+            if (v !== null) {
+              minVal = minVal === null ? v : Math.min(minVal, v);
+              maxVal = maxVal === null ? v : Math.max(maxVal, v);
+            }
+          }
+        }
+        return {
+          id,
+          label: id,
+          row_labels: rowLabels,
+          matrix,
+          min_value: minVal,
+          max_value: maxVal,
+          row_mean_absolute: null,
+          row_peak_absolute: null,
+          coefficient_matrices: null,
+          fit_error_matrix: null,
+        };
+      })
+      .filter((v) => v.matrix.length > 0);
+    const nowIso = new Date().toISOString();
+    const id = crypto.randomUUID();
+    const doc = {
+      schema: "ddalab.result/2",
+      id,
+      file_name: `${header.name}.live`,
+      created_at_iso: nowIso,
+      diagnostics: ["Captured live stream snapshot"],
+      window_centers_seconds: centers,
+      variants,
+      reproduction: {
+        expert_mode: false,
+        compute_device: "live-lsl",
+        variant_ids: variants.map((v) => v.id),
+        selected_channel_indices: header.channels.map((_, i) => i),
+        selected_channel_names: header.channels,
+        variant_channel_indices: {},
+        variant_channel_names: {},
+        variant_pair_indices: {},
+        variant_pair_names: {},
+        window_length_samples: Math.max(1, Math.round(header.sample_rate_hz)),
+        window_step_samples: Math.max(1, Math.round(header.sample_rate_hz / 2)),
+        delays: [7, 10],
+        model_terms: [1, 2, 10],
+        model_dimension: 4,
+        polynomial_order: 4,
+        nr_tau: 2,
+        start_time_seconds: centers[0] ?? 0,
+        end_time_seconds: centers[centers.length - 1] ?? 0,
+        ddalab_version: "live",
+        input_sha256: {},
+        engine_version: "live",
+        git_commit: null,
+        request: {
+          file_path: `${header.name}.live`,
+          channels: header.channels.map((_, i) => i),
+          time_range: { start: 0, end: live.received },
+          preprocessing_options: { highpass: null, lowpass: null },
+          algorithm_selection: { enabled_variants: variants.map((v) => v.id) },
+          window_parameters: {
+            window_length: Math.max(1, Math.round(header.sample_rate_hz)),
+            window_step: Math.max(1, Math.round(header.sample_rate_hz / 2)),
+          },
+          delay_parameters: { delays: [7, 10] },
+          sampling_rate: header.sample_rate_hz,
+        },
+      },
+    };
+    setSnapshotStatus("Saving…");
+    try {
+      const file = new File([JSON.stringify(doc)], `${header.name}_live_snapshot.dda.json`, {
+        type: "application/json",
+      });
+      const importedId = await engine.importResult(file);
+      await refreshAnalyses();
+      setSnapshotStatus("Saved to History.");
+      openResult(importedId);
+    } catch (err) {
+      setSnapshotStatus(`Save failed: ${messageOf(err)}`);
+    }
+  };
 
   if (!live) {
     return (
@@ -113,7 +228,7 @@ function LiveView(props: { address: string; onEnd(reason: string): void }) {
         <Dialog.Title className={editor.title}>{header.name}</Dialog.Title>
         <p className={rail.hint} aria-live="polite">
           {ended ??
-            `${header.channels.length} channels at ${header.sample_rate_hz} Hz, ${(live.received / header.sample_rate_hz).toFixed(0)} s received`}
+            `${header.channels.length} channels at ${header.sample_rate_hz} Hz, ${(live.received / header.sample_rate_hz).toFixed(0)} s received${paused ? " (paused)" : ""}`}
         </p>
         {live.latestClass && (
           <output className={styles.class} aria-label="Latest class">
@@ -125,7 +240,26 @@ function LiveView(props: { address: string; onEnd(reason: string): void }) {
       {Object.entries(header.variants).map(([variant, rows]) => (
         <Results key={variant} live={live} variant={variant} rows={rows} />
       ))}
-      <Dialog.Close className={controls.quiet}>Disconnect</Dialog.Close>
+      <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+        <button
+          type="button"
+          className={controls.button}
+          aria-pressed={paused}
+          onClick={() => {
+            setPaused((p) => {
+              if (p) redraw((n) => n + 1);
+              return !p;
+            });
+          }}
+        >
+          {paused ? "Resume" : "Pause"}
+        </button>
+        <button type="button" className={controls.button} onClick={() => void saveSnapshot()}>
+          Save snapshot to History
+        </button>
+        <Dialog.Close className={controls.quiet}>Disconnect</Dialog.Close>
+        {snapshotStatus && <span className={rail.hint}>{snapshotStatus}</span>}
+      </div>
     </div>
   );
 }

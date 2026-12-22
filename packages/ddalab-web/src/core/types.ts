@@ -6,8 +6,8 @@ export interface VariantInfo {
   /** The name variant configs use, as `cross_dynamical`. */
   app_id: string;
   name: string;
-  /** The variant's bit in the SELECT mask "ST CT CD RESERVED DE SY". */
-  position: number;
+  /** The variant's bit in the SELECT mask "ST CT CD RESERVED DE SY" (omitted for CCD variants). */
+  position?: number;
   channel_format: "individual" | "pairs" | "directed_pairs";
   documentation: string;
 }
@@ -92,6 +92,7 @@ export interface ChannelInfo {
   kind: ChannelKind;
   bids_status: string | null;
   bids_type: string | null;
+  coords?: [number, number, number];
 }
 
 export interface Annotation {
@@ -138,6 +139,12 @@ export interface VariantChannelConfig {
   surrogate_shifts?: number[];
   temporal_lambda?: number;
   max_active_sources?: number;
+}
+
+export interface PreprocessingOptions {
+  highpass?: number | null;
+  lowpass?: number | null;
+  notch?: number | null;
 }
 
 export interface DDARequest {
@@ -240,6 +247,7 @@ export interface ResultDocument {
   diagnostics: string[];
   window_centers_seconds: number[];
   variants: VariantDocument[];
+  channel_coords?: Record<string, [number, number, number]>;
   reproduction: Reproduction;
 }
 
@@ -348,6 +356,7 @@ export interface QualityConfig {
   broadband_high_hz?: number;
   max_line_power_ratio?: number;
   min_window_std_ratio?: number;
+  max_window_std_ratio?: number;
   window_length: number;
   window_step: number;
   start_sample?: number;
@@ -363,6 +372,7 @@ export interface ChannelQualityReport {
   median_window_std: number;
   masked_window_count: number;
   flatline_window_count: number;
+  impulse_window_count?: number;
 }
 
 export interface QualityReport {
@@ -370,9 +380,11 @@ export interface QualityReport {
   total_windows: number;
   excluded_channels: number[];
   channels: ChannelQualityReport[];
-  /** `[channelPos][windowIdx]`: `true` when window is masked (saturation, flatline, or non-finite). */
+  /** `[channelPos][windowIdx]`: `true` when window is masked (saturation, flatline, impulse, or non-finite). */
   window_mask: boolean[][];
 }
+
+export type LandscapeObjective = "min_fit_error" | "surrogate_gain" | "contrast";
 
 /** 2D delay-space sweep (`dda_rs::landscape::DelayLandscapeRequest`). */
 export interface DelayLandscapeRequest {
@@ -386,6 +398,11 @@ export interface DelayLandscapeRequest {
   model_terms?: number[];
   delay_min?: number;
   delay_max?: number;
+  objective?: LandscapeObjective;
+  contrast_start_sample?: number;
+  contrast_end_sample?: number;
+  preprocessing_options?: PreprocessingOptions;
+  sampling_rate?: number;
 }
 
 export interface DelayLandscapeResult {
@@ -394,8 +411,66 @@ export interface DelayLandscapeResult {
   mean_fit_error: (number | null)[][];
   /** `[i][j]` mean ST `a1` for `(delays[i], delays[j])` when `i < j`, `null` otherwise. */
   mean_q: (number | null)[][];
+  objective?: LandscapeObjective;
+  score_matrix?: (number | null)[][];
+  best_score?: number;
   best_pair: [number, number];
   min_fit_error: number;
   windows: number;
   elapsed_ms: number;
+}
+
+/** Strictly causal regime-shift / seizure-onset detector (`dda_rs::detect::DetectConfig`). */
+export interface DetectConfig {
+  channels?: number[];
+  start_sample?: number;
+  end_sample?: number;
+  window_length?: number;
+  window_step?: number;
+  delays?: number[];
+  model_terms?: number[];
+  preprocessing_options?: PreprocessingOptions;
+  baseline_s?: number;
+  top_k?: number;
+  z_threshold?: number;
+  min_consecutive?: number;
+  merge_gap_s?: number;
+  mask_artifacts?: boolean;
+}
+
+export interface ChannelOnsetRank {
+  channel_index: number;
+  label: string;
+  shaft: string;
+  onset_s: number;
+  latency_s: number;
+  peak_z: number;
+}
+
+export interface ShaftOnsetRank {
+  shaft: string;
+  lead_channel: string;
+  onset_s: number;
+  latency_s: number;
+  peak_z: number;
+  active_contacts: number;
+}
+
+export interface DetectedTransition {
+  onset_s: number;
+  peak_s: number;
+  end_s: number;
+  duration_s: number;
+  peak_score: number;
+  channel_ranks: ChannelOnsetRank[];
+  shaft_ranks: ShaftOnsetRank[];
+}
+
+export interface DetectReport {
+  sample_rate_hz: number;
+  total_windows: number;
+  baseline_windows: number;
+  transitions: DetectedTransition[];
+  window_times_s: number[];
+  aggregate_score: number[];
 }

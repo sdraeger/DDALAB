@@ -20,14 +20,14 @@ import {
   outputNames,
   saveBatch,
 } from "../core/batch";
-import { validateRequest } from "../core/ddaForm";
+import { resolveFormForRate, validateRequest } from "../core/ddaForm";
 import type { RecordingInput } from "../core/engine";
 import { bundleFiles } from "../core/exporters";
 import { type AnalysisRecord, persistStorage, recordedManifest, saveAnalysis } from "../core/history";
 import type { AnalysisHandle } from "../core/scheduler";
 import { buildFileSet } from "../core/sources";
 import { messageOf } from "../core/words";
-import { useStore } from "../store/store";
+import { activeRecording, useStore } from "../store/store";
 import { leaving, variants } from "./analyses";
 import type { Export } from "./download";
 import { ask, permitted } from "./handles";
@@ -88,14 +88,20 @@ export function cancelBatch() {
 
 /** Starts a batch of `recordings` with the settings of this moment. */
 export function startBatch(
-  settings: Pick<BatchRecord, "channels" | "interval" | "root" | "handle" | "remote" | "excludeNoisy">,
+  settings: Pick<
+    BatchRecord,
+    "channels" | "interval" | "root" | "handle" | "remote" | "excludeNoisy" | "reference"
+  >,
   recordings: BatchInput[],
 ) {
+  const state = useStore.getState();
+  const reference = settings.reference ?? activeRecording(state)?.reference;
   const batch: BatchRecord = {
     id: crypto.randomUUID(),
     createdAt: Date.now(),
-    form: useStore.getState().ddaForm,
+    form: state.ddaForm,
     ...settings,
+    ...(reference && { reference }),
     paths: recordings.map((r) => r.path),
     results: [],
     status: "running",
@@ -134,13 +140,20 @@ async function runBatch(start: BatchRecord, recordings: BatchInput[]) {
       await keep(batch);
       const byPath = new Map(recordings.map((r) => [r.path, r]));
       const done = new Set(batch.results.map((r) => r.path));
+      let baselineRateHz: number | null = null;
       for (const path of batch.paths.filter((p) => !done.has(p))) {
         if (cancelled || leaving) break;
         const recording = byPath.get(path);
         marks[path] = "running";
         setProgress({ name: path.slice(path.lastIndexOf("/") + 1), marks: { ...marks } });
         const result = recording
-          ? await runOne(batch, recording)
+          ? await runOne(batch, recording, (rateHz) => {
+              if (baselineRateHz === null) {
+                baselineRateHz = rateHz;
+                return null;
+              }
+              return Math.abs(rateHz - baselineRateHz) > 1e-6 ? baselineRateHz : null;
+            })
           : { path, status: "error" as const, warnings: [], error: `Input file not found: ${path}` };
         if (!result) break;
         marks[path] = result.status === "ok" ? "done" : "failed";
@@ -173,19 +186,29 @@ async function runBatch(start: BatchRecord, recordings: BatchInput[]) {
  * as `ddalab batch` words it: an open or a plan refused after `<path>: `, and a failure after the open followed by the
  * recording's warnings, each after a space, with no warnings of its own.
  */
-async function runOne(batch: BatchRecord, recording: BatchInput): Promise<BatchResult | undefined> {
+async function runOne(
+  batch: BatchRecord,
+  recording: BatchInput,
+  observeRate: (rateHz: number) => number | null,
+): Promise<BatchResult | undefined> {
   const { path } = recording;
   const fail = (error: string): BatchResult => ({ path, status: "error", warnings: [], error });
   // The run state keeps a single run from starting beside the batch; no tab owns it.
   const zero = { blocksDone: 0, blocks: 0, windowsDone: 0, windows: 0, etaS: null };
   useStore.setState({ run: { id: "", recordingId: "", status: "running", progress: zero } });
   let input: RecordingInput;
-  if ("input" in recording) input = recording.input;
+  if ("input" in recording)
+    input = batch.reference ? { ...recording.input, reference: batch.reference } : recording.input;
   else {
     const set = buildFileSet(recording.files, path);
     if (!("primary" in set))
       return fail(`${path}: ${"error" in set ? set.error : "one of several recordings"}`);
-    input = { kind: "files", files: set.files, primary: set.primary };
+    input = {
+      kind: "files",
+      files: set.files,
+      primary: set.primary,
+      ...(batch.reference && { reference: batch.reference }),
+    };
   }
   let opened: Awaited<ReturnType<typeof engine.open>>;
   try {
@@ -196,6 +219,19 @@ async function runOne(batch: BatchRecord, recording: BatchInput): Promise<BatchR
   const { info } = opened;
   const failOpened = (error: string) => fail(info.warnings.reduce((text, w) => `${text} ${w}`, error));
   try {
+    const form = resolveFormForRate(batch.form, info.sample_rate_hz);
+    const rateWarnings: string[] = [];
+    const earlierRate = observeRate(info.sample_rate_hz);
+    const hasPhysicalTiming = Boolean(
+      batch.form.physicalTiming?.wlS !== undefined ||
+        batch.form.physicalTiming?.wsS !== undefined ||
+        (batch.form.physicalTiming?.delaysMs && batch.form.physicalTiming.delaysMs.length > 0),
+    );
+    if (earlierRate !== null && !hasPhysicalTiming) {
+      rateWarnings.push(
+        `Sampling rate ${info.sample_rate_hz} Hz differs from earlier ${earlierRate} Hz while batch uses fixed sample counts.`,
+      );
+    }
     const channels = channelsFor(batch.channels, info, opened.analysis_channels, path);
     const interval = intervalFor(batch.interval, info, path);
     const refusal = channels.error ?? interval.error;
@@ -203,8 +239,8 @@ async function runOne(batch: BatchRecord, recording: BatchInput): Promise<BatchR
     let selectedChannels = channels.channels;
     const qualityWarnings: string[] = [];
     if (batch.excludeNoisy && selectedChannels.length > 0) {
-      const wl = Math.max(16, Number(batch.form.windowLength) || 200);
-      const ws = Math.max(1, Math.min(wl, Number(batch.form.windowStep) || 100));
+      const wl = Math.max(16, Number(form.windowLength) || 200);
+      const ws = Math.max(1, Math.min(wl, Number(form.windowStep) || 100));
       const report = await engine
         .quality(opened.id, { window_length: wl, window_step: ws, channels: selectedChannels })
         .catch(() => null);
@@ -220,9 +256,9 @@ async function runOne(batch: BatchRecord, recording: BatchInput): Promise<BatchR
         }
       }
     }
-    const chosen = (await variants).filter((v) => batch.form.variants.includes(v.abbreviation));
+    const chosen = (await variants).filter((v) => form.variants.includes(v.abbreviation));
     const { startS, endS } = interval;
-    const draft = { ...batch.form, variants: chosen, channels: selectedChannels, startS, endS };
+    const draft = { ...form, variants: chosen, channels: selectedChannels, startS, endS };
     const checked = validateRequest(draft, info);
     if (!checked.request) return failOpened(Object.values(checked.errors)[0]);
     // The document names the file by its path in the dataset, as `ddalab batch --bids-dir <folder>` run beside it does.
@@ -268,7 +304,13 @@ async function runOne(batch: BatchRecord, recording: BatchInput): Promise<BatchR
       path,
       status: "ok",
       resultId: record.id,
-      warnings: [...info.warnings, ...channels.warnings, ...interval.warnings, ...qualityWarnings],
+      warnings: [
+        ...info.warnings,
+        ...rateWarnings,
+        ...channels.warnings,
+        ...interval.warnings,
+        ...qualityWarnings,
+      ],
     };
   } catch (error) {
     return failOpened(messageOf(error));

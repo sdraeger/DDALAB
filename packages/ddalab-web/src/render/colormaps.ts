@@ -82,7 +82,7 @@ export const LUTS = Object.fromEntries(MAPS.map(({ name }) => [name, table(TABLE
  * sequential (batlow) in both themes. A map the user `picked` replaces that choice for every array (one stored by an older version and since
  * removed does not).
  */
-const SIGNED = new Set(["ST/q", "CT/q", "CD/q", "SY/q"]);
+const SIGNED = new Set(["ST/q", "CT/q", "CD/q", "CCDLOG/q", "CCD/q", "SY/q"]);
 export const mapOf = (
   variant: string,
   array: "q" | "fit_error",

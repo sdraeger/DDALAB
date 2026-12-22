@@ -110,15 +110,38 @@ test("settings_are_checked_without_a_recording", () => {
 });
 
 test("presets_scale_window_duration_to_sampling_rate", async () => {
-  const { DDA_PRESETS, presetToForm } = await import("./ddaForm");
+  const { DDA_PRESETS, presetToForm, resolveFormForRate } = await import("./ddaForm");
   const coupled = DDA_PRESETS.find((p) => p.id === "coupled_cd_de");
   if (!coupled) throw new Error("coupled_cd_de preset missing");
   const form = presetToForm(coupled, 500);
   expect(form.variants).toEqual(["ST", "CT", "CD", "DE"]);
   expect(form.windowLength).toBe("1000");
   expect(form.windowStep).toBe("500");
+  expect(form.delays).toBe("7, 10");
   expect(form.expert).toBe(true);
   expect(form.modelTerms).toBe("1 2 6");
+
+  // Applying the 250 Hz scalp preset to a 1000 Hz recording scales delays 4x and enables expert mode.
+  const scalp = DDA_PRESETS.find((p) => p.id === "scalp_eeg");
+  if (!scalp) throw new Error("scalp_eeg preset missing");
+  const scalp1k = presetToForm(scalp, 1000);
+  expect(scalp1k.windowLength).toBe("2000");
+  expect(scalp1k.windowStep).toBe("1000");
+  expect(scalp1k.delays).toBe("28, 40");
+  expect(scalp1k.expert).toBe(true);
+  expect(
+    validateRequest(draft({ ...scalp1k, variants: [ST] }), {
+      ...info,
+      sample_rate_hz: 1000,
+      sample_count: 6000,
+    }).request?.delay_parameters.delays,
+  ).toEqual([28, 40]);
+
+  // Mixed-rate batch resolution preserves physical window/step/delays across rates.
+  const at250 = resolveFormForRate(scalp1k, 250);
+  expect(at250.windowLength).toBe("500");
+  expect(at250.windowStep).toBe("250");
+  expect(at250.delays).toBe("7, 10");
 });
 
 test("preprocessing_filters_validate_cutoffs_and_attach_sampling_rate", () => {

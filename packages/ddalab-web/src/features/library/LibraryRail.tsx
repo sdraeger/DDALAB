@@ -37,9 +37,18 @@ const OpenNeuroPanel = lazy(() =>
     () => ({ default: OpenNeuroMissing }),
   ),
 );
+const DandiPanel = lazy(() =>
+  import("../dandi/DandiPanel").then(
+    (module) => ({ default: module.DandiPanel }),
+    () => ({ default: DandiMissing }),
+  ),
+);
 
 function OpenNeuroMissing() {
   return <p className={styles.hint}>OpenNeuro search did not load. Reload the page to use it.</p>;
+}
+function DandiMissing() {
+  return <p className={styles.hint}>DANDI search did not load. Reload the page to use it.</p>;
 }
 const HistoryRail = lazy(() => import("../history/HistoryRail"));
 const ProjectExport = lazy(() =>
@@ -303,6 +312,9 @@ export const LibraryRail = memo(function LibraryRail() {
         <>
           <Suspense>
             <OpenNeuroPanel />
+          </Suspense>
+          <Suspense fallback={null}>
+            <DandiPanel />
           </Suspense>
           <Suspense fallback={null}>
             <LivePanel />

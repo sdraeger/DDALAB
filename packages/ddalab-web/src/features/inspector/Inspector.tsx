@@ -47,6 +47,7 @@ const Provenance = lazy(() => import("../history/Provenance"));
 const Annotations = lazy(() => import("../annotations/AnnotationList"));
 const MetadataEditor = lazy(() => import("./MetadataEditor"));
 const DiscoveryPanel = lazy(() => import("../discovery/DiscoveryPanel"));
+const TransitionScanner = lazy(() => import("../discovery/TransitionScanner"));
 
 /** The electrode groups listed before "Show all". */
 const GROUPS_SHOWN = 8;
@@ -161,6 +162,7 @@ export function Inspector() {
       )}
       {showDiscover && (
         <Suspense fallback={null}>
+          <TransitionScanner key={`scan-${id}`} recordingId={id} />
           <DiscoveryPanel key={id} recordingId={id} />
         </Suspense>
       )}
@@ -273,6 +275,8 @@ const Channels = memo(function Channels(props: {
             ch.masked_window_count > 0 &&
             ch.masked_window_count >= Math.ceil(report.total_windows * 0.25)
           ) {
+            flags.push("clipped");
+          } else if ((ch.impulse_window_count ?? 0) > 0) {
             flags.push("clipped");
           }
           return {

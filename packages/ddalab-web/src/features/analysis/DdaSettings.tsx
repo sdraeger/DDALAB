@@ -58,11 +58,34 @@ export function DdaSettings({ recordingId }: { recordingId: string }) {
   const switchUnits = (next: UnitMode) => {
     if (next === effectiveMode) return;
     if (next === "time" && rate > 0) {
+      const wlS =
+        form.physicalTiming?.wlS ??
+        (Number(form.windowLength) > 0 ? Number(form.windowLength) / rate : undefined);
+      const wsS =
+        form.physicalTiming?.wsS ??
+        (Number(form.windowStep) > 0 ? Number(form.windowStep) / rate : undefined);
+      const delaysMs =
+        form.physicalTiming?.delaysMs ??
+        form.delays
+          .split(/[\s,]+/)
+          .filter(Boolean)
+          .map(Number)
+          .filter((n) => Number.isFinite(n) && n >= 0)
+          .map((d) => Number(((d * 1000) / rate).toFixed(2)));
       setTimeDraft({
-        wlS: formatSeconds(Number(form.windowLength), rate),
-        wsS: formatSeconds(Number(form.windowStep), rate),
-        delaysMs: formatDelaysMs(form.delays, rate),
+        wlS: wlS !== undefined ? String(Number(wlS.toFixed(4))) : "",
+        wsS: wsS !== undefined ? String(Number(wsS.toFixed(4))) : "",
+        delaysMs: delaysMs.join(", "),
       });
+      setDdaForm({
+        physicalTiming: {
+          ...(wlS !== undefined && { wlS }),
+          ...(wsS !== undefined && { wsS }),
+          ...(delaysMs.length > 0 && { delaysMs }),
+        },
+      });
+    } else if (next === "samples") {
+      setDdaForm({ physicalTiming: undefined });
     }
     setUnitMode(next);
   };
@@ -173,9 +196,15 @@ export function DdaSettings({ recordingId }: { recordingId: string }) {
                 setTimeDraft((d) => ({ ...d, wlS: text }));
                 const sec = Number(text.trim());
                 if (Number.isFinite(sec) && sec > 0) {
-                  setDdaForm({ windowLength: String(Math.max(1, Math.round(sec * rate))) });
+                  setDdaForm({
+                    windowLength: String(Math.max(1, Math.round(sec * rate))),
+                    physicalTiming: { ...form.physicalTiming, wlS: sec },
+                  });
                 } else {
-                  setDdaForm({ windowLength: "" });
+                  setDdaForm({
+                    windowLength: "",
+                    physicalTiming: { ...form.physicalTiming, wlS: undefined },
+                  });
                 }
               }}
             />
@@ -188,9 +217,15 @@ export function DdaSettings({ recordingId }: { recordingId: string }) {
                 setTimeDraft((d) => ({ ...d, wsS: text }));
                 const sec = Number(text.trim());
                 if (Number.isFinite(sec) && sec > 0) {
-                  setDdaForm({ windowStep: String(Math.max(1, Math.round(sec * rate))) });
+                  setDdaForm({
+                    windowStep: String(Math.max(1, Math.round(sec * rate))),
+                    physicalTiming: { ...form.physicalTiming, wsS: sec },
+                  });
                 } else {
-                  setDdaForm({ windowStep: "" });
+                  setDdaForm({
+                    windowStep: "",
+                    physicalTiming: { ...form.physicalTiming, wsS: undefined },
+                  });
                 }
               }}
             />
@@ -242,9 +277,15 @@ export function DdaSettings({ recordingId }: { recordingId: string }) {
                     const samples = nums.map((ms) =>
                       ms === 0 ? 0 : Math.max(1, Math.round((ms / 1000) * rate)),
                     );
-                    setDdaForm({ delays: samples.join(", ") });
+                    setDdaForm({
+                      delays: samples.join(", "),
+                      physicalTiming: { ...form.physicalTiming, delaysMs: nums },
+                    });
                   } else {
-                    setDdaForm({ delays: "" });
+                    setDdaForm({
+                      delays: "",
+                      physicalTiming: { ...form.physicalTiming, delaysMs: undefined },
+                    });
                   }
                 }}
               />
@@ -360,7 +401,28 @@ function Field(props: { name: TextField; label: string; unit?: string; value: st
           value={props.value}
           aria-invalid={props.error ? true : undefined}
           aria-describedby={props.error ? `${id}-error` : undefined}
-          onChange={(event) => setDdaForm({ [props.name]: event.target.value })}
+          onChange={(event) => {
+            const value = event.target.value;
+            const timing = useStore.getState().ddaForm.physicalTiming;
+            if (
+              timing &&
+              (props.name === "windowLength" || props.name === "windowStep" || props.name === "delays")
+            ) {
+              const nextTiming = {
+                ...timing,
+                ...(props.name === "windowLength" && { wlS: undefined }),
+                ...(props.name === "windowStep" && { wsS: undefined }),
+                ...(props.name === "delays" && { delaysMs: undefined }),
+              };
+              const hasAny =
+                nextTiming.wlS !== undefined ||
+                nextTiming.wsS !== undefined ||
+                (nextTiming.delaysMs && nextTiming.delaysMs.length > 0);
+              setDdaForm({ [props.name]: value, physicalTiming: hasAny ? nextTiming : undefined });
+            } else {
+              setDdaForm({ [props.name]: value });
+            }
+          }}
         />
         {props.unit && <span aria-hidden>{props.unit}</span>}
       </span>
