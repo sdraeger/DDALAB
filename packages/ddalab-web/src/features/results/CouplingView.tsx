@@ -191,6 +191,7 @@ export default function CouplingView(props: {
         <button
           type="button"
           className={styles.toggle}
+          aria-pressed={fdrOnly}
           data-pressed={fdrOnly || undefined}
           title={
             fdr.calibrated

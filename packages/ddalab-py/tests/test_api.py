@@ -342,3 +342,118 @@ def test_run_with_preprocessing_bandpass_and_notch():
     assert pre["highpass"] == 1.0
     assert pre["lowpass"] == 40.0
     assert pre["notch"] == 60.0
+
+
+def test_predict_arrays_and_epochs_input():
+    rng = np.random.default_rng(11)
+    sfreq = 256.0
+    t = np.arange(int(sfreq * 2)) / sfreq
+    segments = []
+    labels = []
+    groups = []
+    for subj in range(3):
+        for label, hz in (("slow", 4.0), ("fast", 18.0)):
+            s = np.sin(2 * np.pi * hz * t)
+            seg = np.vstack([
+                s + 0.2 * rng.standard_normal(t.size),
+                0.5 * s + 0.2 * rng.standard_normal(t.size),
+            ])
+            segments.append(seg)
+            labels.append(label)
+            groups.append(f"s{subj}")
+
+    class MockEpochs:
+        def __init__(self, arr, ch_names, events, event_id, sfreq):
+            self._arr = arr
+            self.ch_names = ch_names
+            self.events = events
+            self.event_id = event_id
+            self.info = {"sfreq": sfreq}
+
+        def get_data(self):
+            return self._arr
+
+    ep_arr = np.stack(segments, axis=0)
+    event_id = {"slow": 1, "fast": 2}
+    events = np.array([[i * 100, 0, event_id[lbl]] for i, lbl in enumerate(labels)])
+    epochs = MockEpochs(ep_arr, ["A", "B"], events, event_id, sfreq)
+
+    report = ddalab.classify_arrays(
+        epochs,
+        groups=groups,
+        wl=128,
+        ws=64,
+        order=2,
+        n_terms=2,
+        delay_range=(1, 4),
+        folds=3,
+    )
+    assert report["nested_score"] > 0.85
+
+    preds_arr = ddalab.predict_arrays(report, ep_arr)
+    assert len(preds_arr) == len(labels)
+    correct = sum(p["label"] == y for p, y in zip(preds_arr, labels))
+    assert correct >= len(labels) - 1
+
+    preds_ep = ddalab.predict(report, epochs)
+    assert [p["label"] for p in preds_ep] == [p["label"] for p in preds_arr]
+
+
+def test_group_joins_results_participants_and_roi_map(tmp_path):
+    rng = np.random.default_rng(42)
+    sfreq = 200.0
+    t = np.arange(800) / sfreq
+    result_paths = []
+    part_lines = ["participant_id\tgroup"]
+    roi_lines = ["subject\tchannel\troi"]
+
+    for i in range(1, 11):
+        sub = f"sub-{i:02d}"
+        grp = "control" if i <= 5 else "patient"
+        part_lines.append(f"{sub}\t{grp}")
+        hz = 5.0 if grp == "control" else 28.0
+        ch_a = f"LA{i}"
+        ch_b = f"LC{i}"
+        roi_lines.append(f"{sub}\t{ch_a}\thippocampus")
+        roi_lines.append(f"{sub}\t{ch_b}\tcortex")
+        sig_a = np.sin(2 * np.pi * hz * t) + 0.05 * rng.standard_normal(t.size)
+        sig_b = np.sin(2 * np.pi * 10.0 * t) + 0.05 * rng.standard_normal(t.size)
+        res = ddalab.run(np.vstack([sig_a, sig_b]), sfreq=sfreq, ch_names=[ch_a, ch_b], wl=200, ws=100)
+        out = tmp_path / f"{sub}_task-rest_dda.json"
+        res.save(out)
+        result_paths.append(out)
+
+    participants = tmp_path / "participants.tsv"
+    participants.write_text("\n".join(part_lines) + "\n")
+    roi_map = tmp_path / "roi_map.tsv"
+    roi_map.write_text("\n".join(roi_lines) + "\n")
+    csv_out = tmp_path / "group_rows.csv"
+
+    report = ddalab.group(
+        results=result_paths,
+        participants=participants,
+        group_col="group",
+        roi_map=roi_map,
+        permutations=500,
+        csv=csv_out,
+    )
+    assert report["subjects_total"] == 10
+    assert sorted(report["groups"]) == ["control", "patient"]
+    by_feat = {f["feature"]: f for f in report["features"]}
+    assert "hippocampus" in by_feat and "cortex" in by_feat
+    assert by_feat["hippocampus"]["q_value"] < 0.05
+    assert csv_out.is_file()
+    assert len(csv_out.read_text().strip().splitlines()) == 21
+
+
+def test_to_mne_when_installed():
+    result = ddalab.run(EDF, variants=["ST"], wl=100, ws=50, channels=[0, 1])
+    try:
+        import mne  # noqa: F401
+    except ImportError:
+        with pytest.raises(ImportError, match="mne"):
+            result.to_mne("ST")
+    else:
+        raw = result.to_mne("ST")
+        assert list(raw.ch_names) == result.variants["ST"].row_labels
+        assert raw.get_data().shape == result.variants["ST"].q.shape

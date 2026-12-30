@@ -1,6 +1,5 @@
 pub mod batch;
 pub mod classify;
-pub mod detect;
 pub mod group;
 pub mod info;
 pub mod inspect;

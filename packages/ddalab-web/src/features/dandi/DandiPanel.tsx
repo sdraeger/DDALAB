@@ -6,7 +6,14 @@ import { bytes, messageOf, count as plural } from "../../core/words";
 import controls from "../../styles/controls.module.css";
 import rail from "../library/LibraryRail.module.css";
 import styles from "../openneuro/OpenNeuroPanel.module.css";
-import { type DandiAsset, type DandiHit, dandiRecordingInput, listNwbAssets, searchDandisets } from "./api";
+import {
+  type DandiAsset,
+  type DandiHit,
+  dandiRecordingInput,
+  listNwbAssets,
+  resolveAssetUrl,
+  searchDandisets,
+} from "./api";
 
 type Status = { kind: "idle" } | { kind: "busy"; text: string } | { kind: "error"; text: string };
 
@@ -61,8 +68,9 @@ export function DandiPanel() {
   const streamAsset = (dandiset: DandiHit, asset: DandiAsset) => {
     void run(
       `Opening ${asset.name}`,
-      async () => {
-        await openInput(dandiRecordingInput(dandiset, asset));
+      async (sig) => {
+        const directUrl = await resolveAssetUrl(dandiset.id, dandiset.version, asset, sig);
+        await openInput(dandiRecordingInput(dandiset, asset, directUrl), { signal: sig });
       },
       () => {},
     );

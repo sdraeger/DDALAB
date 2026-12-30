@@ -35,7 +35,6 @@ __all__ = [
     "classify",
     "classify_arrays",
     "delay_landscape",
-    "detect",
     "group",
     "predict",
     "predict_arrays",
@@ -596,47 +595,6 @@ def group(
         argv += ["--event", event]
     if csv is not None:
         argv += ["--csv", os.fspath(csv)]
-    return _command(argv)
-
-
-def detect(
-    file: PathLike,
-    *,
-    channels: Optional[Sequence[int]] = None,
-    wl: Optional[int] = None,
-    wl_s: Optional[float] = None,
-    ws: Optional[int] = None,
-    ws_s: Optional[float] = None,
-    baseline_s: float = 30.0,
-    z_threshold: float = 4.0,
-    highpass: Optional[float] = None,
-    lowpass: Optional[float] = None,
-    notch: Optional[float] = None,
-    reference: Optional[str] = None,
-    sfreq: Optional[float] = None,
-) -> dict:
-    """Runs the strictly causal ST transition detector (`ddalab detect`) on `file`."""
-    argv = ["detect", "--file", os.fspath(file), "--baseline-s", str(baseline_s), "--z-threshold", str(z_threshold)]
-    if channels is not None:
-        argv += ["--channels", *map(str, channels)]
-    if wl is not None:
-        argv += ["--wl", str(wl)]
-    if wl_s is not None:
-        argv += ["--wl-s", str(wl_s)]
-    if ws is not None:
-        argv += ["--ws", str(ws)]
-    if ws_s is not None:
-        argv += ["--ws-s", str(ws_s)]
-    if highpass is not None:
-        argv += ["--highpass", str(highpass)]
-    if lowpass is not None:
-        argv += ["--lowpass", str(lowpass)]
-    if notch is not None:
-        argv += ["--notch", str(notch)]
-    if reference is not None:
-        argv += ["--reference", _reference(reference) or ""]
-    if sfreq is not None:
-        argv += ["--sr", str(sfreq)]
     return _command(argv)
 
 

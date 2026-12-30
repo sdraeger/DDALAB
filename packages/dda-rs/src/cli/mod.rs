@@ -73,7 +73,6 @@ where
         Command::Stream(args) => commands::stream::execute(args),
         Command::Landscape(args) => commands::landscape::execute(args),
         Command::Quality(args) => commands::quality::execute(args),
-        Command::Detect(args) => commands::detect::execute(args),
         Command::Group(args) => commands::group::execute(args),
     };
     match outcome {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { dandiRecordingInput, parseAssetsPage, parseDandisetsPage } from "./api";
+import { dandiRecordingInput, parseAssetsPage, parseDandisetsPage, pickDirectAssetUrl } from "./api";
 
 describe("dandi api", () => {
   it("parses published and draft dandisets cleanly", () => {
@@ -55,5 +55,13 @@ describe("dandi api", () => {
       expect(input.dataset?.id).toBe("DANDI:000019");
       expect(input.dataset?.doi).toBe("10.48324/dandi.000019/0.220126.1903");
     }
+    const direct = pickDirectAssetUrl(
+      [
+        "https://api.dandiarchive.org/api/assets/uuid-1/download/",
+        "https://dandiarchive.s3.amazonaws.com/blobs/ab/cd/ef",
+      ],
+      assets[0].downloadUrl,
+    );
+    expect(direct).toBe("https://dandiarchive.s3.amazonaws.com/blobs/ab/cd/ef");
   });
 });

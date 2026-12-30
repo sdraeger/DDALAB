@@ -47,7 +47,6 @@ const Provenance = lazy(() => import("../history/Provenance"));
 const Annotations = lazy(() => import("../annotations/AnnotationList"));
 const MetadataEditor = lazy(() => import("./MetadataEditor"));
 const DiscoveryPanel = lazy(() => import("../discovery/DiscoveryPanel"));
-const TransitionScanner = lazy(() => import("../discovery/TransitionScanner"));
 
 /** The electrode groups listed before "Show all". */
 const GROUPS_SHOWN = 8;
@@ -162,7 +161,6 @@ export function Inspector() {
       )}
       {showDiscover && (
         <Suspense fallback={null}>
-          <TransitionScanner key={`scan-${id}`} recordingId={id} />
           <DiscoveryPanel key={id} recordingId={id} />
         </Suspense>
       )}

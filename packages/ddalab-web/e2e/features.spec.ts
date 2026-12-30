@@ -73,16 +73,27 @@ test("preprocessing_quality_coupling_epochs_and_svg_export", async ({ page }) =>
   await expect(qualityBtn).toHaveAttribute("aria-pressed", "true");
   await expect(qualityBtn).toHaveText(/^Quality \(\d+ ch\)$/, { timeout: 20_000 });
 
-  // Directed CouplingView on CD tab.
+  // Directed CouplingView on CD tab + BH-FDR toggle.
   await result(page).getByRole("tab", { name: "CD" }).click();
   await result(page).getByRole("button", { name: "Network" }).click();
   await expect(result(page).getByRole("table", { name: "Coupling adjacency matrix" })).toBeVisible();
   const netSvg = result(page).getByRole("img", { name: "Coupling network graph" });
   await expect(netSvg).toBeVisible();
+  const fdrBtn = result(page).getByRole("button", { name: /BH-FDR/ });
+  await fdrBtn.click();
+  await expect(fdrBtn).toHaveAttribute("aria-pressed", "true");
+  await fdrBtn.click();
   await result(page).getByRole("button", { name: "View mean" }).click();
   await expect(result(page).getByText(/Directed coupling · Mean/)).toBeVisible();
 
-  // Event-locked EpochView on ST tab (add a user annotation inside 0..5 s so trials align).
+  // SpatialView on ST tab (Fp1 & Fp2 form a 2-contact Fp group so sEEG/shaft layout activates).
+  await result(page).getByRole("tab", { name: "ST" }).click();
+  await result(page).getByRole("button", { name: "Spatial" }).click();
+  await expect(result(page).getByRole("img", { name: /shaft depth map|topomap/i })).toBeVisible({
+    timeout: 15_000,
+  });
+
+  // Event-locked EpochView on ST tab (add user annotations inside 0..5 s so trials align and permutation test runs).
   await page.evaluate(() => {
     const state = window.__ddalab.store.getState();
     const rec = state.activeRecordingId ? state.recordings[state.activeRecordingId] : undefined;
@@ -98,12 +109,17 @@ test("preprocessing_quality_coupling_epochs_and_svg_export", async ({ page }) =>
       },
     }));
   });
-  await result(page).getByRole("tab", { name: "ST" }).click();
   await result(page).getByRole("button", { name: "Epochs" }).click();
   await expect(result(page).getByText(/aligned trial/)).toBeVisible({ timeout: 15_000 });
   await result(page).getByRole("combobox", { name: "Event" }).selectOption("stimulus");
   await expect(result(page).getByText(/2 aligned trials/)).toBeVisible();
+  await expect(result(page).getByRole("combobox", { name: "Test vs" })).toBeVisible();
   const epochSvg = result(page).getByRole("img", { name: "Event-locked epoch average" });
   await expect(epochSvg).toBeVisible();
   expect(await epochSvg.locator("polyline").count()).toBeGreaterThan(0);
+
+  // DANDI Archive browser section in Library rail.
+  await page.getByRole("button", { name: "OpenNeuro" }).click();
+  await expect(page.getByRole("region", { name: "DANDI Archive" })).toBeVisible();
+  await expect(page.getByRole("searchbox", { name: "Search DANDI Archive" })).toBeVisible();
 });

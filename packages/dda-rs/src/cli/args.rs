@@ -45,8 +45,6 @@ pub enum Command {
     Landscape(LandscapeArgs),
     /// Evaluate declarative signal quality rules (line noise, flatline/clipping, impulse artifacts)
     Quality(QualityArgs),
-    /// Strictly causal regime-shift / seizure-onset detector with contact and shaft latency ranking
-    Detect(DetectArgs),
     /// Multi-subject group statistics joining batch results, participants.tsv, events, and optional ROI tables
     Group(GroupArgs),
 }
@@ -666,95 +664,6 @@ pub struct QualityArgs {
     /// Mask windows whose std falls below ratio * channel median std
     #[arg(long, default_value_t = 0.01)]
     pub min_std_ratio: f64,
-
-    /// Sampling rate in Hz for text files
-    #[arg(long)]
-    pub sr: Option<f64>,
-
-    #[command(flatten)]
-    pub reference: ReferenceArgs,
-
-    /// Output JSON file (default: stdout)
-    #[arg(short, long)]
-    pub output: Option<String>,
-
-    /// Compact JSON output
-    #[arg(long, default_value_t = false)]
-    pub compact: bool,
-}
-
-#[derive(Args)]
-pub struct DetectArgs {
-    /// Input data file path
-    #[arg(long)]
-    pub file: String,
-
-    /// 0-based analysis channel indices (default: all analysis channels not marked bad)
-    #[arg(long, num_args = 1..)]
-    pub channels: Option<Vec<usize>>,
-
-    #[command(flatten)]
-    pub range: RangeArgs,
-
-    /// Window length in samples
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-    pub wl: Option<u32>,
-
-    /// Window length in seconds
-    #[arg(long, conflicts_with = "wl", value_parser = positive_seconds)]
-    pub wl_s: Option<f64>,
-
-    /// Window step in samples
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-    pub ws: Option<u32>,
-
-    /// Window step in seconds
-    #[arg(long, conflicts_with = "ws", value_parser = positive_seconds)]
-    pub ws_s: Option<f64>,
-
-    /// Delay values (tau) in samples
-    #[arg(long, num_args = 1.., default_values_t = crate::DEFAULT_DELAYS)]
-    pub delays: Vec<i32>,
-
-    /// Model term indices
-    #[arg(long, num_args = 1.., default_values_t = crate::DEFAULT_MODEL_TERMS)]
-    pub model: Vec<i32>,
-
-    /// Optional zero-phase Butterworth highpass cutoff in Hz
-    #[arg(long)]
-    pub highpass: Option<f64>,
-
-    /// Optional zero-phase Butterworth lowpass cutoff in Hz
-    #[arg(long)]
-    pub lowpass: Option<f64>,
-
-    /// Optional zero-phase power-line notch frequency in Hz
-    #[arg(long)]
-    pub notch: Option<f64>,
-
-    /// Strictly causal rolling baseline duration in seconds
-    #[arg(long, default_value_t = 30.0, value_parser = positive_seconds)]
-    pub baseline_s: f64,
-
-    /// Top-K channel robust z-scores averaged for the aggregate transition score
-    #[arg(long, default_value_t = 3)]
-    pub top_k: usize,
-
-    /// Robust MAD z-score threshold for flagging a regime shift
-    #[arg(long, default_value_t = 4.0)]
-    pub z_threshold: f64,
-
-    /// Minimum consecutive supra-threshold windows required to confirm an onset
-    #[arg(long, default_value_t = 2)]
-    pub min_consecutive: usize,
-
-    /// Merge detected transitions separated by fewer than this many seconds
-    #[arg(long, default_value_t = 5.0)]
-    pub merge_gap_s: f64,
-
-    /// Disable masking flatline/impulse artifact windows prior to baseline scoring
-    #[arg(long, default_value_t = false)]
-    pub no_artifact_mask: bool,
 
     /// Sampling rate in Hz for text files
     #[arg(long)]

@@ -37,8 +37,6 @@ import type {
   DDARequest,
   DelayLandscapeRequest,
   DelayLandscapeResult,
-  DetectConfig,
-  DetectReport,
   EngineVersion,
   ManifestExtras,
   Metadata,
@@ -165,8 +163,6 @@ export interface Engine {
     request: DelayLandscapeRequest,
     signal?: AbortSignal,
   ): Promise<DelayLandscapeResult>;
-  /** Runs strictly causal regime-shift / seizure-onset detection on `id` using the warm worker. */
-  detectTransitions(id: string, config: DetectConfig, signal?: AbortSignal): Promise<DetectReport>;
   /** Deletes the files of results a reload or a crash left unfinished; their ids. */
   sweepInterrupted(): Promise<string[]>;
   /** The manifest of a complete result. */
@@ -737,17 +733,6 @@ export function createEngine(): Engine {
       }),
       signal,
     );
-  const detectTransitions = (id: string, config: DetectConfig, signal?: AbortSignal): Promise<DetectReport> =>
-    runWarm<DetectReport>(
-      id,
-      (input, _info, inputKey, wasmModule) => ({
-        input,
-        inputKey,
-        detect: config,
-        ...(wasmModule ? { wasmModule } : {}),
-      }),
-      signal,
-    );
   const classify = (id: string, request: ClassifyRequest, signal?: AbortSignal): Promise<ClassifyReport> => {
     const { input } = opened(id);
     return getSharedWasm().then(
@@ -965,7 +950,6 @@ export function createEngine(): Engine {
     classify,
     quality,
     delayLandscape,
-    detectTransitions,
     sweepInterrupted: () => call({ type: "sweepResults" }),
     resultManifest: (resultId) => call({ type: "resultManifest", resultId }),
     resultArray: (resultId, variant, array) => call({ type: "resultArray", resultId, variant, array }),

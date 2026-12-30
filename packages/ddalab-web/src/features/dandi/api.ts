@@ -134,11 +134,44 @@ export function dandiSourceOf(dandiset: DandiHit, asset: DandiAsset): DatasetSou
   };
 }
 
-export function dandiRecordingInput(dandiset: DandiHit, asset: DandiAsset): RecordingInput {
+export function pickDirectAssetUrl(contentUrl: unknown, fallback: string): string {
+  if (Array.isArray(contentUrl)) {
+    const s3 = contentUrl.find(
+      (u): u is string => typeof u === "string" && /^https:\/\/[^/]*s3\.amazonaws\.com\//i.test(u),
+    );
+    if (s3) return s3;
+  }
+  return fallback;
+}
+
+/**
+ * Resolves the direct CORS-enabled S3 blob URL for a DANDI asset via its metadata `contentUrl`,
+ * avoiding the 302 redirect on `/api/assets/{id}/download/` which lacks `Access-Control-Allow-Origin`.
+ */
+export async function resolveAssetUrl(
+  dandisetId: string,
+  version: string,
+  asset: DandiAsset,
+  signal?: AbortSignal,
+): Promise<string> {
+  const url = `${API_BASE}/dandisets/${encodeURIComponent(dandisetId)}/versions/${encodeURIComponent(version)}/assets/${encodeURIComponent(asset.assetId)}/`;
+  const res = await fetch(url, { signal }).catch((err: Error) => {
+    throw err.name === "AbortError" ? err : new Error(UNREACHABLE);
+  });
+  if (!res.ok) return asset.downloadUrl;
+  const meta = (await res.json()) as { contentUrl?: unknown };
+  return pickDirectAssetUrl(meta.contentUrl, asset.downloadUrl);
+}
+
+export function dandiRecordingInput(
+  dandiset: DandiHit,
+  asset: DandiAsset,
+  directUrl?: string,
+): RecordingInput {
   return {
     kind: "url",
     primary: asset.name,
-    files: [{ name: asset.name, url: asset.downloadUrl, size: asset.size }],
+    files: [{ name: asset.name, url: directUrl ?? asset.downloadUrl, size: asset.size }],
     dataset: dandiSourceOf(dandiset, asset),
   };
 }

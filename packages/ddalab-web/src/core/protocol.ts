@@ -13,8 +13,6 @@ import type {
   DDARequest,
   DelayLandscapeRequest,
   DelayLandscapeResult,
-  DetectConfig,
-  DetectReport,
   EngineVersion,
   ManifestExtras,
   Metadata,
@@ -197,7 +195,6 @@ export type DdaRequest =
     | { input: RecordingInput; inputKey?: string; classify: ClassifyRequest }
     | { input: RecordingInput; inputKey?: string; quality: QualityConfig }
     | { input: RecordingInput; inputKey?: string; landscape: DelayLandscapeRequest }
-    | { input: RecordingInput; inputKey?: string; detect: DetectConfig }
   ) & {
     /** Precompiled `ddalab.wasm` module shared from the main thread so workers skip redundant fetch+compile. */
     wasmModule?: WebAssembly.Module;
@@ -214,8 +211,7 @@ export type DdaReply =
         | PreviewResult
         | ClassifyReport
         | QualityReport
-        | DelayLandscapeResult
-        | DetectReport;
+        | DelayLandscapeResult;
       wasmBytes?: number;
       gpu?: boolean;
     }

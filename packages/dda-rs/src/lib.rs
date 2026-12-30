@@ -3,7 +3,6 @@ pub mod ccd_stats;
 pub mod classify;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cli;
-pub mod detect;
 pub mod document;
 pub mod engine;
 pub mod group;
