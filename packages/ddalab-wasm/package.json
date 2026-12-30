@@ -1,6 +1,6 @@
 {
   "name": "ddalab-wasm",
-  "version": "2.11.1",
+  "version": "2.12.0",
   "description": "The DDALAB delay differential analysis engine (dda-rs) as WebAssembly, with a Node host",
   "type": "module",
   "exports": {

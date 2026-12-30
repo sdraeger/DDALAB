@@ -27,7 +27,7 @@ It reads EDF, BDF, BrainVision and delimited text. `ddalab --help` lists the oth
 
 ```toml
 [dependencies]
-dda-rs = "2.11.1"
+dda-rs = "2.12.0"
 ```
 
 ## Quick Start
